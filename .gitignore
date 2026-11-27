@@ -1,0 +1,23 @@
+# never commit anything the app produced
+quick-auth.json
+captured-session.json
+quick-token.json
+quick-send-state.json
+quick-compress-cache.json
+quick-session.txt
+quick-compress-session.txt
+*.log
+*.exe
+
+# python / build
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+
+# editor noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
