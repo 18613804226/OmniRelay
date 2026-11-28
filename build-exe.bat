@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 rem ---------------------------------------------------------------
 rem  Build a single-file quick-proxy.exe with PyInstaller.
 rem  Output: dist\quick-proxy.exe
@@ -30,8 +30,8 @@ if not defined PY (
 echo python = %PY%
 echo.
 
-echo [1/3] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py"
+echo [1/4] syntax check ...
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] syntax error, see the line number above.
   pause
@@ -40,21 +40,32 @@ if errorlevel 1 (
 echo       ok
 
 echo.
-echo [2/3] installing pyinstaller (skipped when already present) ...
+echo [2/4] installing pyinstaller (skipped when already present) ...
 "%PY%" -m pip install --quiet --upgrade pyinstaller
 if errorlevel 1 echo [WARN] pip failed - continuing in case pyinstaller already exists.
 
 echo.
-echo [3/3] building one-file exe ...
+echo [3/4] building quick-proxy.exe (server) ...
 "%PY%" -m PyInstaller --onefile --clean --noconfirm --name quick-proxy --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0quick_proxy.py"
 if errorlevel 1 (
-  echo [ERROR] build failed.
+  echo [ERROR] server build failed.
   pause
   exit /b 1
 )
 
 echo.
-echo done: dist\quick-proxy.exe
-echo put it next to quick-auth.json (or one folder below) and double-click it.
+echo [4/4] building quick-ui.exe (config panel, no console) ...
+"%PY%" -m PyInstaller --onefile --noconsole --clean --noconfirm --name quick-ui --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0qr_ui.py"
+if errorlevel 1 (
+  echo [ERROR] ui build failed.
+  pause
+  exit /b 1
+)
+
+echo.
+echo done: dist\quick-proxy.exe  +  dist\quick-ui.exe
+echo put both in the same folder; double-click quick-ui.exe for the config panel.
+echo quick-proxy.exe with no args also opens the panel; the panel launches it with --server.
+echo the panel needs no python on the target pc.
 echo.
 pause

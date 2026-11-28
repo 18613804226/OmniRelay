@@ -6,6 +6,11 @@ quick-send-state.json
 quick-compress-cache.json
 quick-session.txt
 quick-compress-session.txt
+quick-ui.json
+quick-stats.json
+quick-client.jsonl
+quick-providers.json
+quick-requests.jsonl
 *.log
 *.exe
 

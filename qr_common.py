@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""quickrelay 的共享基础：路径、环境配置、日志、发送状态和 HTTP 小工具。
+
+qr_runtime、qr_auth、qr_diagnostics 都从这里导入，避免运行时与凭据/探针模块
+互相 import。这里不放业务逻辑，只放跨模块共享的常量和状态。
+"""
+
+import hashlib
+import json
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import uuid
+import urllib.error
+import urllib.request
+from urllib.parse import quote
+
+
+# --------------------------------------------------------------------------
+# paths / env
+# --------------------------------------------------------------------------
+
+def _base_dir():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BASE = _base_dir()
+
+
+def _search_dirs():
+    """Look next to the exe/script, then up to three levels up, including the
+    capture folder (the credentials may be written there) and dist (the exe)."""
+    dirs = []
+    d = BASE
+    for _ in range(4):
+        dirs.append(d)
+        dirs.append(os.path.join(d, 'capture'))
+        dirs.append(os.path.join(d, 'dist'))
+        parent = os.path.dirname(d)
+        if not parent or parent == d:
+            break
+        d = parent
+    return dirs
+
+
+def _find_file(name):
+    for folder in _search_dirs():
+        cand = os.path.join(folder, name)
+        if os.path.exists(cand):
+            return cand
+    return ''
+
+
+CAPTURE = _find_file('captured-session.json')
+AUTH_FILE = _find_file('quick-auth.json')
+# Keep the log next to the credentials that are actually in use, so the exe can
+# be launched from anywhere and the log still lands where the user expects.
+LOG = os.path.join(os.path.dirname(AUTH_FILE or CAPTURE or BASE), 'quick-proxy.log')
+
+PORT = int(os.environ.get('QUICK_WS_PORT') or 8767)
+MODEL = os.environ.get('QUICK_WS_MODEL') or 'quick-client'
+TIMEOUT_MS = int(os.environ.get('QUICK_WS_TIMEOUT') or 120000)
+WORKSPACE = os.environ.get('QUICK_WORKSPACE') or ''
+MAX_PROMPT = int(os.environ.get('QUICK_MAX_PROMPT') or 64000)
+# 实测硬上限：Quick 服务端对单条 user_message 有 64 KB 的限制，超了直接回
+# {"code":"FrameTooLarge","message":"This message is over the 64 KB size limit"}，
+# 消息根本没进模型。所以按 UTF-8 字节算，留 4 KB 给 JSON 外壳和元数据。
+MAX_BYTES = int(os.environ.get('QUICK_MAX_BYTES') or 60000)
+CTX_CHARS = int(os.environ.get('QUICK_CTX_CHARS') or 48000)
+# App.tsx is 32k chars / 1057 lines. At 12000 it went in at 37%, so the model
+# saw lines 133+ only and asked for "the missing beginning" twice per answer.
+FILE_CHARS = int(os.environ.get('QUICK_FILE_CHARS') or 36000)
+MAX_FILES = int(os.environ.get('QUICK_MAX_FILES') or 3)
+
+# ---- context compression: never truncate, let the model summarise ----
+# 64 KB 是消息硬上限，超了服务端直接退回，所以超限时唯一的正解是把内容压小，
+# 而不是砍掉一半。压缩走 Quick 自己：分段摘要 -> 必要时对摘要再摘要。
+COMPRESS_ON = os.environ.get('QUICK_COMPRESS') != '0'
+# 单次摘要请求最多带多少字节。留足空间给指令，且必须小于 MAX_BYTES。
+COMPRESS_CHUNK = int(os.environ.get('QUICK_COMPRESS_CHUNK') or 40000)
+# 摘要轮数：一轮不够（摘要还是太长）就对摘要再摘要。每轮大约压到 1/5，
+# 3 轮 ≈ 1/125，对付“整个文件塞进历史”这类情况够了。
+COMPRESS_ROUNDS = int(os.environ.get('QUICK_COMPRESS_ROUNDS') or 3)
+# 一段内容最多被压到多少字节，再小就只剩标题了，没有意义。
+COMPRESS_MIN_ROOM = int(os.environ.get('QUICK_COMPRESS_MIN_ROOM') or 6000)
+# ---- 增量发送：把 64 KB 从「整个对话」变成「这一轮新增的部分」----
+# 以前每轮都把完整历史重新发一遍。可服务端那条 thread 里本来就存着前几轮，
+# 于是同一段内容在模型的上下文里出现两三次 —— 它开始复读，而且每轮都要重传
+# 几万字节。现在只发上一轮之后新增的部分，让服务端自己往后接，和真客户端
+# 一致：一条连接、一次 session_connect、多轮 user_message。
+# 已发送前缀的长度和 sha1 落盘（quick-send-state.json），重启后仍能对上，
+# 不会把历史重复灌一次。
+# 触发压缩的软上限。这个值以前是 200000，实测偏低到离谱：turn_usage 里服务端
+# 自己报的是 context_window=1000000，一次正常回合就写了 cache_write 134708
+# tokens。也就是说历史到 200 KB 时根本没到上下文边界，却被我们判成「太长」，
+# 结果每十几轮就摘要一次、换一条新 thread、把缓存的 prompt 全丢掉，还要重传
+# 附件。现在按真实上限留足余量：1.2 MB 文本 ≈ 30-40 万 tokens。
+HIST_CHARS = int(os.environ.get('QUICK_HIST_CHARS') or 1200000)
+HIST_KEEP = int(os.environ.get('QUICK_HIST_KEEP') or 24000)      # 压缩后大致留多少字节
+# 服务端自报的上下文窗口（来自 turn_usage，实测 1000000）。只用来看板和 /v1/models。
+LAST_CTX = {'v': 0}
+# 增量发送的总开关。它依赖「服务端确实保存了这条 thread 的历史」这个前提 ——
+# 先跑一次 deltaprobe.bat 确认（20 秒），不对就设 QUICK_DELTA=0 回到旧行为。
+DELTA_ON = os.environ.get('QUICK_DELTA') != '0'
+
+# 同一个 thread 复用一条 WebSocket：省掉每轮的 TLS + 握手（0.3-0.7 秒），
+# 也更接近真客户端。任何异常都会关掉它并重连重试一次，所以打开它不会把链路
+# 搞死；QUICK_KEEPALIVE=1 才启用，默认保持一次性连接的行为。
+KEEPALIVE = os.environ.get('QUICK_KEEPALIVE') == '1'
+
+# One Quick conversation per proxy process. A fresh uuid per request made the
+# Quick client open a brand-new conversation for every Kilo turn, so the
+# sidebar filled up with "New Conversation". Pin it with QUICK_SESSION_ID, or
+# set QUICK_NEW_SESSION=1 to get the old one-thread-per-turn behaviour back.
+def _load_session_id(name='quick-session.txt', env_key='QUICK_SESSION_ID'):
+    """Stable across restarts too: keeping the id on disk means the Quick
+    sidebar holds one conversation instead of one per launch."""
+    env = (os.environ.get(env_key) or '').strip()
+    if env:
+        return env
+    path = os.path.join(os.path.dirname(AUTH_FILE) if AUTH_FILE else BASE, name)
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            saved = f.read().strip()
+        if len(saved) >= 8:
+            return saved
+    except Exception:
+        pass
+    fresh = str(uuid.uuid4())
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(fresh)
+    except Exception:
+        pass
+    return fresh
+
+
+SESSION_ID = _load_session_id()
+# 压缩任务单独占一条 Quick 会话。用主会话的话，服务端那条 thread 的历史里会
+# 攒一堆「把下面这段压成要点」，真正的对话反而被这些工具话术稀释；分开之后
+# 主会话干干净净，而且压缩会话也能跨轮复用（摘要缓存 + 历史都在里面）。
+COMPRESS_SESSION_ID = _load_session_id('quick-compress-session.txt',
+                                       'QUICK_COMPRESS_SESSION_ID')
+NEW_SESSION_EACH = os.environ.get('QUICK_NEW_SESSION') == '1'
+
+
+def new_session_id():
+    return str(uuid.uuid4()) if NEW_SESSION_EACH else SESSION_ID
+
+
+# One conversation means one live stream. Two overlapping requests would open
+# two sockets on the same thread and the backend drops both, so turns are
+# queued instead of interleaved.
+ASK_GATE = threading.Lock()
+
+
+def ask_serial(fn, *args, **kwargs):
+    with ASK_GATE:
+        return fn(*args, **kwargs)
+
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()) + '.' + \
+        ('%03d' % (int(time.time() * 1000) % 1000)) + 'Z ' + str(msg) + '\n'
+    with _log_lock:
+        try:
+            with open(LOG, 'a', encoding='utf-8') as f:
+                f.write(line)
+        except Exception:
+            pass
+
+
+def jdump(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+# --------------------------------------------------------------------------
+# 增量发送状态
+# --------------------------------------------------------------------------
+# 服务端那条 thread 自己会记事，所以我们只需要发「上次之后新增的部分」。
+# 两份哈希保证不重复：一份是这条「对话」的 head（消息开头的指纹，用来把
+# Kilo 的生成标题这类旁路请求分到自己的 thread 里，不来污染主线），一份是
+# 已经发出去的前缀。前缀对不上（Kilo condense、重试改写）就换一条新 thread
+# 重发全集，绝不往旧 thread 里塞重复内容。
+
+def _sha1(text):
+    return hashlib.sha1((text or '').encode('utf-8', 'ignore')).hexdigest()
+
+
+def _head_key(hist_text, head_text=''):
+    """对话指纹。只看第一条消息（系统提示）：同一段系统提示 = 同一条对话；
+    「生成标题」那种短提示自成一条，不会来抢主线的 thread。
+    注意不能用整段历史的前缀 —— 历史会变长，指纹就跟着漂了。"""
+    src = head_text if head_text else (hist_text or '')[:1500]
+    return _sha1(src)[:16]
+
+
+def _state_path():
+    return os.path.join(os.path.dirname(LOG), 'quick-send-state.json')
+
+
+_STATE = {'items': {}, 'last': SESSION_ID}
+_STATE_LOCK = threading.Lock()
+# selftest 会造一份假历史，不能让它把真实进度写进磁盘
+_STORE_ON = {'v': True}
+
+
+def state_load():
+    try:
+        with open(_state_path(), 'r', encoding='utf-8') as f:
+            obj = json.load(f)
+    except Exception:
+        return
+    if not isinstance(obj, dict):
+        return
+    items = obj.get('items')
+    if not isinstance(items, dict):
+        return
+    clean = {}
+    for k, v in items.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        sid = v.get('sid')
+        if not (isinstance(sid, str) and len(sid) >= 8):
+            continue
+        try:
+            n = max(0, int(v.get('len') or 0))
+        except Exception:
+            n = 0
+        rec = {'sid': sid, 'len': n, 'sha': v.get('sha') or ''}
+        if isinstance(v.get('base'), str) and v['base']:
+            rec['base'] = v['base']
+            try:
+                rec['cut'] = max(0, int(v.get('cut') or 0))
+            except Exception:
+                rec['cut'] = 0
+        clean[k] = rec
+    last = obj.get('last')
+    if not (isinstance(last, str) and len(last) >= 8):
+        last = list(clean.values())[-1]['sid'] if clean else SESSION_ID
+    with _STATE_LOCK:
+        _STATE['items'] = clean
+        _STATE['last'] = last
+
+
+def state_save():
+    if not _STORE_ON['v']:
+        return
+    with _STATE_LOCK:
+        snap = {'items': dict(_STATE['items']), 'last': _STATE['last']}
+    tmp = _state_path() + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(snap, f, ensure_ascii=False)
+        os.replace(tmp, _state_path())
+    except Exception as e:
+        log('send-state save failed: ' + str(e)[:120])
+
+
+def active_sid():
+    """最近用过的那条 thread。只在调用方没指定 sid 时兜底。"""
+    with _STATE_LOCK:
+        return _STATE.get('last') or SESSION_ID
+
+
+def hist_view(hist_all, head_text=''):
+    """把「客户端给的完整历史」映射成「这条 thread 里实际存在的表示」。
+
+    压缩过的那条 thread 只有「摘要 + 摘要之后的原文」，所以这里用记下来的
+    base/cut 把前面一段换掉。映射之后文本只增不减，增量发送才能一直对得上。
+    返回 (text, already_compacted)。
+    """
+    key = _head_key(hist_all, head_text)
+    with _STATE_LOCK:
+        ent = dict(_STATE['items'].get(key) or {})
+    base = ent.get('base') or ''
+    cut = int(ent.get('cut') or 0)
+    text = hist_all or ''
+    if base and len(text) >= cut:
+        return base + text[cut:], True
+    return text, False
+
+
+def set_base(head_text, summary, cut, sid):
+    """记下「前 cut 个字符已经被压成 summary」，这样下一轮不会又压一次。"""
+    key = _head_key(summary, head_text)
+    with _STATE_LOCK:
+        _STATE['items'][key] = {'sid': sid or SESSION_ID, 'len': 0, 'sha': '',
+                                'base': summary, 'cut': cut}
+        _STATE['last'] = _STATE['items'][key]['sid']
+    state_save()
+
+
+def forget_head(head_text):
+    """把这条对话的进度清零，并换一条新 thread。
+
+    什么时候需要：这个 thread 在服务端已经不存在了（换账号、token 重建、
+    服务端清理），这时只发增量等于什么都没给模型看 —— 表现是空回答或彻底
+    跑题。清零之后下一轮整段重发，base/cut 也一起丢掉。
+    """
+    key = _head_key('', head_text)
+    with _STATE_LOCK:
+        rec = dict(_STATE['items'].get(key) or {})
+        rec.pop('base', None)
+        rec.pop('cut', None)
+        rec.update({'sid': str(uuid.uuid4()), 'len': 0, 'sha': ''})
+        _STATE['items'][key] = rec
+        _STATE['last'] = rec['sid']
+    log('send-state reset for this thread; next turn resends the full history')
+    state_save()
+
+
+def plan_send(hist_text, head_text=''):
+    """返回 (mode, delta, sid)。
+
+    mode='delta' 只发新增部分；'full' 这条 thread 还是空的，发全集；
+    'reset' 前缀对不上，换一条新 thread 发全集（旧 thread 保持原样，不污染）。
+    """
+    text = hist_text or ''
+    key = _head_key(text, head_text)
+    with _STATE_LOCK:
+        ent = dict(_STATE['items'].get(key) or {})
+        empty = not _STATE['items']
+    sid = ent.get('sid') or (SESSION_ID if empty else str(uuid.uuid4()))
+    if not DELTA_ON:
+        return 'full', text, sid
+    n = int(ent.get('len') or 0)
+    if n <= 0:
+        return 'full', text, sid
+    if len(text) >= n and _sha1(text[:n]) == ent.get('sha'):
+        return 'delta', text[n:], sid
+    return 'reset', text, str(uuid.uuid4())
+
+
+def commit_send(sid, hist_text, head_text=''):
+    """请求成功之后才提交：失败的那一轮下次会原样重发，不会凭空跳过一段。
+
+    只更新 sid/len/sha，base/cut 要留着 —— 它们记录的是更早的压缩。
+    """
+    key = _head_key(hist_text, head_text)
+    with _STATE_LOCK:
+        rec = dict(_STATE['items'].get(key) or {})
+        rec.update({'sid': sid or SESSION_ID,
+                    'len': len(hist_text or ''),
+                    'sha': _sha1(hist_text)})
+        _STATE['items'][key] = rec
+        _STATE['last'] = rec['sid']
+        while len(_STATE['items']) > 12:
+            # dict 保持插入序，砍掉最早的那条，状态文件不会无限长
+            _STATE['items'].pop(next(iter(_STATE['items'])), None)
+    state_save()
+
+
+# --------------------------------------------------------------------------
+# HTTP helpers
+# --------------------------------------------------------------------------
+
+_SSL = ssl.create_default_context()
+_OPENER = None
+
+
+def _opener():
+    global _OPENER
+    if _OPENER is None:
+        import urllib.request
+        # Never route through the system proxy (it may be pointing at mitmdump).
+        _OPENER = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=_SSL),
+        )
+    return _OPENER
+
+
+def http_post(url, body, headers, cfg):
+    import urllib.request
+    import urllib.error
+    data = body if isinstance(body, bytes) else str(body).encode('utf-8')
+    req = urllib.request.Request(url, data=data, method='POST')
+    req.add_header('Authorization', 'Bearer ' + (cfg.get('jwt') or cfg.get('token') or ''))
+    req.add_header('Content-Length', str(len(data)))
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with _opener().open(req, timeout=60) as resp:
+            return {'status': resp.status, 'body': resp.read().decode('utf-8', 'replace')}
+    except urllib.error.HTTPError as e:
+        return {'status': e.code, 'body': e.read().decode('utf-8', 'replace')}
+
+
+def parse_attachment_id(text):
+    try:
+        obj = json.loads(text)
+        for key in ('attachmentId', 'attachment_id', 'id'):
+            if isinstance(obj.get(key), str) and obj[key]:
+                return obj[key]
+    except Exception:
+        pass
+    m = re.search(r'"attachmentId"\s*:\s*"([^"]+)"', text)
+    if m:
+        return m.group(1)
+    m = re.search(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', text, re.I)
+    return m.group(0) if m else ''
+
+
+def upload_attachment(image, cfg, session_id):
+    if not cfg.get('jwt') and not cfg.get('token'):
+        log('skip image upload: no jwt and no ws token available')
+        return None
+    buf = image['buffer']
+    url = (cfg['tenant'].rstrip('/') + '/integration/quick-work/upload-attachment?name=' +
+           quote(image['name']) + '&contentType=' + quote(image['mime']) +
+           '&contentLength=' + str(len(buf)))
+    log('uploading image %s bytes=%d' % (image['name'], len(buf)))
+    up = http_post(url, buf, {'Content-Type': image['mime']}, cfg)
+    log('upload status=%s body=%s' % (up['status'], up['body'][:300]))
+    attachment_id = parse_attachment_id(up['body'])
+    if not attachment_id:
+        raise RuntimeError('upload-attachment returned no attachmentId: ' + up['body'][:300])
+
+    envelope = {
+        'eventType': 'invokeAgent',
+        'eventBody': {
+            'invokeAgent': {
+                'path': 'files/upload/' + session_id,
+                'queryParams': {'_method': 'POST'},
+                'body': {'attachmentId': attachment_id},
+            },
+        },
+    }
+    try:
+        reg = http_post(cfg['tenant'].rstrip('/') + '/integration/quick-work/qbs-event',
+                        jdump(envelope), {'Content-Type': 'application/json'}, cfg)
+        log('register attachment status=%s' % reg['status'])
+    except Exception as e:
+        log('register attachment failed: ' + str(e))
+
+    return {
+        'type': 'image',
+        'name': image['name'],
+        'size': len(buf),
+        'mimeType': image['mime'],
+        'attachmentId': attachment_id,
+        'contentSha256': hashlib.sha256(buf).hexdigest(),
+    }
+
+

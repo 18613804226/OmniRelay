@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""quickrelay 图形界面（HTML 版，界面参考 Magpie 的分页 + 列表行）。
+
+纯标准库：内置一个只绑定 127.0.0.1 的 HTTP 服务，页面用 HTML/CSS/JS 渲染，
+优先用 Edge/Chrome 的应用模式弹独立窗口。界面负责改配置、管理供应商、
+启停中继子进程、看日志和用量；中继本身仍是 quick_proxy.py / quick-proxy.exe。
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.request
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import qr_providers
+
+BASE = (os.path.dirname(sys.executable)
+        if getattr(sys, 'frozen', False)
+        else os.path.dirname(os.path.abspath(__file__)))
+SETTINGS = os.path.join(BASE, 'quick-ui.json')
+
+
+def _log_dir():
+    for n in ('quick-auth.json', 'captured-session.json'):
+        if os.path.exists(os.path.join(BASE, n)):
+            return BASE
+    cap = os.path.join(BASE, 'capture')
+    if os.path.isdir(cap):
+        for n in ('quick-auth.json', 'captured-session.json'):
+            if os.path.exists(os.path.join(cap, n)):
+                return BASE
+    return os.path.dirname(BASE)
+
+
+STATS_FILE = os.path.join(_log_dir(), 'quick-stats.json')
+REQUESTS_FILE = os.path.join(_log_dir(), 'quick-requests.jsonl')
+
+FIELDS = [
+    ('QUICK_WS_PORT', '监听端口', '8767', 'base URL: http://127.0.0.1:<端口>/v1'),
+    ('QUICK_AGENT_MODE', '默认模型', 'smart', '请求里的 model 优先；smart / balance 等'),
+    ('QUICK_THINKING', '思考强度', 'medium', 'low / medium / high'),
+    ('QUICK_WS_TIMEOUT', '单轮超时', '120000', '超时后发送 stop_generation'),
+    ('QUICK_MAX_BYTES', '单帧软上限', '60000', '服务端硬限 64 KB，留壳位'),
+    ('QUICK_HIST_CHARS', '历史压缩触发', '1200000', '超过才压缩历史'),
+    ('QUICK_WORKSPACE', '内联工作目录', '', '留空 = 模型用自己的 read 工具'),
+]
+TOGGLES = [
+    ('QUICK_DELTA', '增量发送', '每轮只发新增', True),
+    ('QUICK_AUTO_TOKEN', '自动凭据', '凭据管理器读令牌', True),
+    ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手', False),
+]
+DEFAULTS = {k: d for k, _, d, _ in FIELDS}
+DEFAULTS.update({k: d for k, _, _, d in TOGGLES})
+
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+_NEW_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+
+
+def _server_cmd():
+    if getattr(sys, 'frozen', False):
+        exe = os.path.join(BASE, 'quick-proxy.exe')
+        return [exe, '--server'] if os.path.exists(exe) else []
+    return [sys.executable, os.path.join(BASE, 'quick_proxy.py'), '--server']
+
+
+class State:
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+        self.lines = deque(maxlen=3000)
+        self.cfg = dict(DEFAULTS)
+        self.load()
+
+    def load(self):
+        try:
+            with open(SETTINGS, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            for k, v in data.items():
+                if k in self.cfg:
+                    self.cfg[k] = v
+        except Exception:
+            pass
+
+    def save(self, cfg=None):
+        if cfg:
+            for k in self.cfg:
+                if k in cfg:
+                    self.cfg[k] = cfg[k]
+        try:
+            with open(SETTINGS, 'w', encoding='utf-8') as f:
+                json.dump(self.cfg, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    def env(self):
+        env = dict(os.environ)
+        for k, v in self.cfg.items():
+            if v is None:
+                continue
+            env[k] = ('1' if v else '0') if isinstance(v, bool) else str(v)
+        env['PYTHONIOENCODING'] = 'utf-8'
+        return env
+
+    def log(self, text):
+        with self.lock:
+            self.lines.append(text)
+
+    def spawn(self, args, tag):
+        cmd = _server_cmd()
+        if not cmd:
+            self.log('!! 找不到 quick_proxy.py / quick-proxy.exe\n')
+            return False
+        with self.lock:
+            if self.proc and self.proc.poll() is None:
+                self.log('>> 已在运行（pid %d）\n' % self.proc.pid)
+                return False
+        try:
+            proc = subprocess.Popen(
+                cmd + args, env=self.env(),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+                creationflags=_NO_WINDOW | _NEW_GROUP)
+        except Exception as e:
+            self.log('!! 启动失败: %s\n' % e)
+            return False
+        with self.lock:
+            self.proc = proc
+        self.log('>> %s %s\n' % (tag, ' '.join(args) or '(server)'))
+        threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
+        return True
+
+    def _reader(self, proc):
+        try:
+            for line in proc.stdout:
+                self.log(line)
+        except Exception:
+            pass
+        self.log('>> 进程退出 (code %s)\n' % proc.poll())
+
+    def stop(self):
+        with self.lock:
+            proc = self.proc
+        if proc and proc.poll() is None:
+            self.log('>> 停止子进程 pid %d\n' % proc.pid)
+            try:
+                proc.terminate()
+            except Exception as e:
+                self.log('!! 停止失败: %s\n' % e)
+        return True
+
+    def stats(self):
+        port = str(self.cfg.get('QUICK_WS_PORT') or '8767')
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:%s/v1/stats' % port, timeout=0.6) as r:
+                return json.loads(r.read().decode('utf-8', 'replace'))
+        except Exception:
+            pass
+        try:
+            with open(STATS_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def running(self):
+        with self.lock:
+            return bool(self.proc and self.proc.poll() is None)
+
+    def requests(self, n=50):
+        rows = []
+        try:
+            with open(REQUESTS_FILE, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            rows.append(json.loads(line))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return rows[-max(1, n):]
+
+    def providers(self):
+        return qr_providers.load()
+
+    def add_provider(self, p):
+        pid = str(p.get('id') or '').strip()
+        if not pid:
+            raise ValueError('供应商 id 不能为空')
+        data = qr_providers.load()
+        old = next((x for x in data['providers'] if x.get('id') == pid), {})
+        entry = dict(old)
+        entry.update({'id': pid, 'type': p.get('type') or 'openai',
+                      'base_url': (p.get('base_url') or '').strip()})
+        if p.get('key'):
+            entry['key'] = p['key']
+        if isinstance(p.get('models'), list):
+            entry['models'] = [m for m in p['models'] if m]
+        if isinstance(p.get('accounts'), list) and p['accounts']:
+            entry['accounts'] = p['accounts']
+        entry.setdefault('enabled', True)
+        data['providers'] = [x for x in data['providers'] if x.get('id') != pid] + [entry]
+        qr_providers.save(data)
+        return entry
+
+    def toggle_provider(self, pid, enabled):
+        data = qr_providers.load()
+        for x in data['providers']:
+            if x.get('id') == pid:
+                x['enabled'] = bool(enabled)
+                qr_providers.save(data)
+                return x
+        raise ValueError('unknown provider: ' + str(pid))
+
+    def del_provider(self, pid):
+        data = qr_providers.load()
+        data['providers'] = [x for x in data['providers'] if x.get('id') != pid]
+        qr_providers.save(data)
+
+
+STATE = State()
+
+PAGE = r'''<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>quickrelay</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--ink:#1f2430;--muted:#667085;--line:#e6e8ec;--accent:#4f7cff;
+  --ok:#1f9d55;--warn:#b54708;--err:#b42318;--log:#0f1420;--logink:#d6e0f5;--ts:#5f6f8f;
+  --shadow:0 1px 2px rgba(16,24,40,.05)}
+body.dark{--bg:#0d1220;--card:#161d2c;--ink:#e6eaf3;--muted:#8b95a7;--line:#273043;
+  --accent:#5b8bff;--ok:#3ddc84;--warn:#ffb86b;--err:#ff8a8a;--log:#0a0f1a;--logink:#d6e0f5;
+  --ts:#4f5f7f;--shadow:0 1px 2px rgba(0,0,0,.3)}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 "Inter","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",
+  "PingFang SC","Noto Sans SC",system-ui,sans-serif;color:var(--ink);background:var(--bg);
+  min-height:100vh;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+.wrap{max-width:1120px;margin:0 auto;padding:12px 20px 30px}
+.topbar{display:flex;align-items:center;gap:12px;padding:8px 4px 10px}
+.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:#fff;font-weight:700;
+  font-size:15px;background:linear-gradient(135deg,var(--accent),#8a5cf6)}
+nav.tabs{display:flex;gap:2px;margin-left:6px}
+nav.tabs button{border:0;background:transparent;color:var(--muted);font:600 13px inherit;padding:7px 12px;
+  border-radius:8px;cursor:pointer;height:auto}
+nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:var(--shadow)}
+.spacer{flex:1}
+.iconbtn{border:1px solid var(--line);background:var(--card);color:var(--muted);border-radius:9px;
+  padding:6px 9px;font:12px inherit;cursor:pointer;height:auto}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;
+  background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:#c3c9d6}
+.dot.on{background:var(--ok);animation:pulse 1.6s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(31,157,85,.35)}70%{box-shadow:0 0 0 7px rgba(31,157,85,0)}100%{box-shadow:0 0 0 0 rgba(31,157,85,0)}}
+section[hidden]{display:none}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;
+  box-shadow:var(--shadow);margin-bottom:14px}
+.panel h2{font-size:12px;margin:0 0 12px;color:var(--muted);font-weight:700;letter-spacing:.6px;
+  text-transform:uppercase}
+.listrow{display:flex;align-items:center;gap:14px;padding:12px 4px}
+.listrow + .listrow{border-top:1px solid var(--line)}
+.ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;font-weight:700;color:#fff;
+  background:linear-gradient(135deg,var(--accent),#8a5cf6);flex:none}
+.listrow .meta{flex:1;min-width:0}
+.listrow .name{font-size:14px;font-weight:600;color:var(--ink)}
+.listrow .sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{font-size:11px;color:var(--muted);border:1px solid var(--line);padding:3px 8px;border-radius:999px}
+.badge.ok{color:var(--ok);border-color:rgba(31,157,85,.3)}
+button{border:0;border-radius:9px;height:34px;padding:0 13px;font-family:inherit;font-size:12.5px;
+  font-weight:600;cursor:pointer;background:var(--card);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line);
+  transition:.15s}
+button:hover{filter:brightness(.98)}
+button.primary{background:linear-gradient(135deg,var(--accent),#6b93ff);color:#fff;box-shadow:none}
+button.danger{background:#e5484d;color:#fff;box-shadow:none}
+button.warn{background:#fff4e5;color:#b54708;box-shadow:inset 0 0 0 1px #f5c98a}
+button:disabled{opacity:.55;cursor:not-allowed}
+.cards{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.card{background:var(--bg);border:1px solid var(--line);border-radius:11px;padding:8px 10px}
+.card .k{color:var(--muted);font-size:10.5px}
+.card .v{font-size:16px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+.cards.off{opacity:.5}
+.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.field label{display:block;color:#475467;font-size:13px;font-weight:600;margin-bottom:6px}
+body.dark .field label{color:#aab4c8}
+.inp{position:relative}
+.inp input{width:100%;height:38px;padding:0 30px 0 10px;border:1px solid var(--line);border-radius:9px;
+  background:var(--bg);color:var(--ink);font-size:14px;outline:none}
+.inp input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,124,255,.14)}
+.inp input.bad{border-color:var(--err);box-shadow:0 0 0 3px rgba(180,35,24,.12)}
+.unit{position:absolute;right:9px;top:50%;transform:translateY(-50%);color:var(--muted);font-size:11px}
+.hint{color:#8a94a6;font-size:12px;margin-top:4px}
+body.dark .hint{color:#98a2b3}
+.conv{color:var(--accent);font-size:11px;margin-top:1px}
+details.adv{margin-top:20px;border-top:1px solid var(--line);padding-top:14px}
+details.adv summary{cursor:pointer;color:#475467;font-size:13px;font-weight:600;list-style:none}
+body.dark details.adv summary{color:#aab4c8}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary:before{content:'▸ ';color:var(--muted)}
+details.adv[open] summary:before{content:'▾ '}
+.sumhint{color:var(--muted);font-weight:400;font-size:12px;margin-left:6px}
+details.adv .fgrid{margin-top:12px}
+.seg{display:flex;width:100%;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--bg)}
+.seg button{flex:1;border:0;background:transparent;box-shadow:none;padding:0;height:36px;font-size:13px;color:var(--muted)}
+.seg button.on{background:var(--accent);color:#fff;font-weight:600}
+.seg button:hover{transform:none;filter:none}
+.opts{margin-top:2px}
+.opt{display:flex;justify-content:space-between;align-items:center;padding:12px 0;gap:14px}
+.opt + .opt{border-top:1px solid var(--line)}
+.opt .name{font-size:13px;font-weight:600;color:#2b3345}
+body.dark .opt .name{color:#dbe2f0}
+.opt .desc{font-size:12px;color:#8a94a6;margin-top:2px}
+.switch{display:inline-flex;align-items:center;cursor:pointer;flex:none}
+.switch input{display:none}
+.track{width:36px;height:20px;border-radius:999px;background:#d5dae5;position:relative;transition:.15s}
+.track:after{content:'';position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:2px;left:2px;transition:.15s}
+.switch input:checked + .track{background:var(--accent)}
+.switch input:checked + .track:after{left:18px}
+.actions{display:flex;flex-direction:column;gap:12px;margin-top:20px}
+.actions button.primary{width:100%}
+.diag{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.diagtitle{font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.6px;text-transform:uppercase}
+.logwrap{background:var(--log);border:0;border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;
+  height:calc(100vh - 330px);min-height:320px;position:relative}
+.bar{display:flex;gap:6px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+.bar .t{color:#8fa3c8;font-size:11px;letter-spacing:.5px;text-transform:uppercase}
+.bar .sp{flex:1}
+.bar button{background:#1b2436;color:#9fb0d0;box-shadow:none;height:28px;font-size:11px;padding:0 9px}
+.bar button:hover{background:#243049;color:#d6e0f5}
+.bar button.quit{background:transparent;color:#ff8a8a}
+.bar .auto{display:inline-flex;align-items:center;gap:5px;color:#8fa3c8;font-size:11px}
+#log{flex:1;overflow:auto;white-space:pre-wrap;word-break:break-word;color:var(--logink);
+  font:12px/1.6 "Cascadia Code","JetBrains Mono",ui-monospace,Consolas,monospace;margin:0}
+#log .ts{color:var(--ts)} #log .warn{color:#ffc46b} #log .err{color:#ff8a8a}
+#ph{position:absolute;left:14px;top:46px;color:#5f6f8f;font:12px ui-monospace,Consolas,monospace}
+.reqlist{margin-top:10px;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.reqlist div{padding:2px 0;border-top:1px dashed var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.provider-form{display:grid;grid-template-columns:1fr 1.4fr 1fr 1fr auto;gap:8px;margin-top:12px;align-items:end}
+.prov-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px}
+.prov-search{height:32px;border:1px solid var(--line);border-radius:9px;background:var(--bg);
+  padding:0 10px;font-size:12px;color:var(--ink);outline:none;width:200px}
+.chev{background:transparent;box-shadow:none;color:var(--muted);font-size:17px;padding:0 6px;height:28px}
+.provdetail{padding:2px 4px 12px 66px;color:var(--muted);font-size:12px;line-height:1.75}
+.provdetail code{background:var(--bg);border:1px solid var(--line);padding:1px 5px;border-radius:5px}
+.provider-form .field label{font-size:12px}
+.provider-form .inp input{height:34px}
+table.req{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+table.req th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:6px 4px;border-bottom:1px solid var(--line)}
+table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink)}
+.muted{color:var(--muted)}
+.usage{color:var(--muted);font-size:12px;line-height:1.8}
+.usage code{background:rgba(79,124,255,.1);color:var(--accent);padding:1px 6px;border-radius:5px;font-size:11.5px}
+.usage .cp{height:26px;font-size:11px;padding:0 8px}
+.modal{position:fixed;inset:0;background:rgba(15,20,32,.45);backdrop-filter:blur(3px);display:grid;
+  place-items:center;z-index:50}
+.modal[hidden]{display:none}
+.modal-card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px;
+  width:min(390px,90vw);box-shadow:0 24px 60px rgba(0,0,0,.28);animation:pop .16s ease}
+@keyframes pop{from{transform:scale(.96);opacity:0}to{transform:scale(1);opacity:1}}
+.warnicon{width:38px;height:38px;border-radius:12px;background:#fff4e5;color:#b54708;display:grid;
+  place-items:center;font-weight:700;font-size:20px;margin-bottom:10px}
+.modal-card h3{margin:0 0 6px;font-size:15px}
+.modal-card p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.65}
+.modal-btns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+@media(max-width:900px){.cards{grid-template-columns:repeat(3,1fr)}.fgrid,.provider-form{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="logo">Q</div>
+    <nav class="tabs">
+      <button data-tab="overview" class="on">概览</button>
+      <button data-tab="config">配置</button>
+      <button data-tab="providers">供应商</button>
+      <button data-tab="usage">用量</button>
+      <button data-tab="help">说明</button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="pill"><span class="dot" id="dot"></span><span id="status">未启动</span></div>
+    <button class="iconbtn" id="btnTheme">🌗</button>
+  </div>
+
+  <section id="tab-overview">
+    <div class="panel">
+      <div class="listrow">
+        <div class="ico">Q</div>
+        <div class="meta">
+          <div class="name">quickrelay</div>
+          <div class="sub" id="ovSub">本地 OpenAI 兼容中继 · 未启动</div>
+        </div>
+        <span class="badge" id="ovBadge">离线</span>
+        <button class="primary js-toggle">启动中继</button>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>用量</h2>
+      <div class="cards" id="cards"></div>
+      <div class="reqlist" id="reqlist"></div>
+    </div>
+    <div class="panel logwrap">
+      <div class="bar">
+        <span class="t">运行日志</span><span class="sp"></span>
+        <label class="auto"><input type="checkbox" id="autoScroll" checked>自动滚动</label>
+        <button id="btnCopy">复制</button>
+        <button id="btnClear">清空</button>
+        <button id="btnQuit" class="quit">退出界面</button>
+      </div>
+      <pre id="log"></pre>
+      <div id="ph">等待启动…</div>
+    </div>
+  </section>
+
+  <section id="tab-config" hidden>
+    <div class="panel">
+      <h2>基础</h2>
+      <div class="fgrid" id="baseFields"></div>
+      <h2 style="margin-top:24px">选项</h2>
+      <div class="opts" id="switches"></div>
+      <details class="adv">
+        <summary>高级 <span class="sumhint">超时 · 帧上限 · 压缩 · 工作目录</span></summary>
+        <div class="fgrid" id="advFields"></div>
+      </details>
+      <div class="actions">
+        <button class="primary js-toggle">启动中继</button>
+        <div class="diag">
+          <span class="diagtitle">诊断</span>
+          <button id="btnSelf">离线自检</button>
+          <button id="btnHs">握手探针</button>
+          <button id="btnProbe" class="warn">真实提问 ⚠耗额度</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-providers" hidden>
+    <div class="panel">
+      <div class="prov-head">
+        <h2 style="margin:0">供应商</h2>
+        <input class="prov-search" id="provSearch" placeholder="查找供应商">
+      </div>
+      <div id="providers"></div>
+      <div class="provider-form">
+        <div class="field"><label>id</label><div class="inp"><input id="provId" placeholder="deepseek"></div></div>
+        <div class="field"><label>base_url</label><div class="inp"><input id="provBase" placeholder="https://api.deepseek.com/v1"></div></div>
+        <div class="field"><label>模型（逗号分隔，可空）</label><div class="inp"><input id="provModels" placeholder="deepseek-chat,deepseek-reasoner"></div></div>
+        <div class="field"><label>key（可空）</label><div class="inp"><input id="provKey" type="password" placeholder="sk-…"></div></div>
+        <button class="primary" id="btnProvAdd" disabled>添加</button>
+      </div>
+      <div class="hint" style="margin-top:8px">请求 model 填 <code>id/模型名</code> 走该上游；「模型」只用于列表展示，可留空。内置 quick 不需要填写。</div>
+    </div>
+  </section>
+
+  <section id="tab-usage" hidden>
+    <div class="panel">
+      <h2>请求历史</h2>
+      <table class="req" id="reqtable">
+        <thead><tr><th>时间</th><th>模型</th><th>模式</th><th>输入</th><th>输出</th><th>耗时</th><th>状态</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="hint" id="reqEmpty">暂无请求。</div>
+    </div>
+  </section>
+
+  <section id="tab-help" hidden>
+    <div class="panel">
+      <h2>兼容与用法</h2>
+      <div class="usage">
+        任何支持「自定义 base URL + API Key」的 OpenAI 兼容客户端都能接：Kilo Code、Cline、
+        Roo Code、Continue 等。<br>
+        base URL：<code id="baseurl">http://127.0.0.1:8767/v1</code>
+        <button class="cp" id="btnCopyUrl">复制</button><br>
+        API Key：任意非空；model：<code>smart</code> / <code>balance</code>。<br><br>
+        多协议：<code>/v1/messages</code>（Anthropic）、<code>/v1/responses</code>、
+        <code>/v1beta/models/…:generateContent</code>（Gemini）。<br>
+        一键写配置：<code>python quick_proxy.py --setup-agent kilo|cline</code>。<br><br>
+        非标准客户端：任何 POST 路径都会尝试解析；认不出的请求记录到
+        <code>quick-client.jsonl</code>。
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-card">
+    <div class="warnicon">!</div>
+    <h3 id="mTitle">确认</h3>
+    <p id="mText"></p>
+    <div class="modal-btns">
+      <button id="mCancel">取消</button>
+      <button id="mOk" class="warn">确定</button>
+    </div>
+  </div>
+</div>
+<script>
+const FIELDS = %FIELDS%;
+const TOGGLES = %TOGGLES%;
+const UNITS = {QUICK_WS_TIMEOUT:'ms', QUICK_MAX_BYTES:'字节', QUICK_HIST_CHARS:'字符'};
+const BASE_KEYS = ['QUICK_WS_PORT','QUICK_AGENT_MODE'];
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+let cfg = {}, logLen = 0, autoScroll = true, running = false;
+
+function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function fmtBytes(v){v=Number(v)||0; if(v<1024) return v+' B'; if(v<1048576) return (v/1024).toFixed(1)+' KB'; return (v/1048576).toFixed(2)+' MB';}
+function fmtTime(ts){return new Date((ts||0)*1000).toTimeString().slice(0,5);}
+function conv(k,v){
+  if(k==='QUICK_WS_TIMEOUT'){const n=Number(v); return n>=1000?'≈ '+(n/1000).toFixed(n%1000?1:0)+' 秒':'';}
+  if(k==='QUICK_MAX_BYTES'){const n=Number(v); return n>=1024?'≈ '+(n/1024).toFixed(1)+' KB':'';}
+  if(k==='QUICK_HIST_CHARS'){const n=Number(v); return n>=1048576?'≈ '+(n/1048576).toFixed(1)+' MB':'';}
+  return '';
+}
+
+/* ---- tabs ---- */
+$$('nav.tabs button').forEach(b => b.onclick = () => {
+  $$('nav.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $$('section').forEach(s => s.hidden = s.id !== 'tab-' + b.dataset.tab);
+  if(b.dataset.tab === 'usage') loadRequests();
+  if(b.dataset.tab === 'providers') loadProviders();
+});
+
+/* ---- stats ---- */
+const SPECS = [['requests','请求数'],['prompt_tokens','输入 tokens'],['completion_tokens','输出 tokens'],
+  ['context_window','上下文窗口'],['sent_bytes','已发送'],['threads','线程数']];
+$('#cards').innerHTML = SPECS.map(([k,l]) => `<div class="card"><div class="k">${l}</div><div class="v" data-stat="${k}">0</div></div>`).join('');
+
+/* ---- config ---- */
+function fieldHtml(f){
+  const [k,label,def,hint] = f, v = cfg[k] ?? def, unit = UNITS[k] || '';
+  return `<div class="field"><label>${label}</label>
+    <div class="inp"><input data-k="${k}" value="${esc(v)}" ${k==='QUICK_WS_PORT'?'inputmode="numeric"':''}>
+      ${unit?`<span class="unit">${unit}</span>`:''}</div>
+    ${hint?`<div class="hint">${hint}</div>`:''}
+    <div class="conv" id="conv_${k}">${conv(k,v)}</div></div>`;
+}
+function render(){
+  const base = FIELDS.filter(f => BASE_KEYS.includes(f[0]));
+  const adv = FIELDS.filter(f => !BASE_KEYS.includes(f[0]) && f[0] !== 'QUICK_THINKING');
+  $('#baseFields').innerHTML = base.map(fieldHtml).join('') + `
+    <div class="field"><label>思考强度</label>
+      <div class="seg" id="segThink">${['low','medium','high'].map(x =>
+        `<button data-v="${x}" class="${(cfg.QUICK_THINKING||'medium')===x?'on':''}">${x}</button>`).join('')}</div>
+      <div class="hint">影响 Quick 的思考预算</div></div>`;
+  $('#advFields').innerHTML = adv.map(fieldHtml).join('');
+  $('#switches').innerHTML = TOGGLES.map(([k,label,desc,def]) => `
+    <div class="opt"><div><div class="name">${label}</div><div class="desc">${desc}</div></div>
+      <label class="switch"><input type="checkbox" data-k="${k}" ${(cfg[k] ?? def)?'checked':''}>
+      <span class="track"></span></label></div>`).join('');
+  $$('#baseFields input,#advFields input').forEach(i => {
+    i.oninput = () => { cfg[i.dataset.k] = i.value; const c = $('#conv_'+i.dataset.k); if(c) c.textContent = conv(i.dataset.k, i.value); updateBaseUrl(); };
+  });
+  $$('#switches input').forEach(i => i.onchange = () => cfg[i.dataset.k] = i.checked);
+  $$('#segThink button').forEach(b => b.onclick = () => {
+    cfg.QUICK_THINKING = b.dataset.v;
+    $$('#segThink button').forEach(x => x.classList.toggle('on', x === b));
+  });
+  updateBaseUrl();
+}
+function updateBaseUrl(){
+  const p = cfg.QUICK_WS_PORT || '8767';
+  $('#baseurl').textContent = 'http://127.0.0.1:' + p + '/v1';
+}
+
+/* ---- log ---- */
+function fmtLine(s){
+  let cls = '';
+  if(/ERROR|!!|Traceback|失败|Exception/.test(s)) cls = 'err';
+  else if(/WARN|警告|MISSING|skipped|not found/i.test(s)) cls = 'warn';
+  const t = s.match(/^(\d{4}-\d\d-\d\dT[\d:.]+Z|\d\d:\d\d:\d\d)/);
+  if(t) return `<span class="ts">${esc(t[1])}</span>` + esc(s.slice(t[1].length));
+  if(cls) return `<span class="${cls}">${esc(s)}</span>`;
+  return esc(s);
+}
+function renderLog(text){
+  const el = $('#log');
+  const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+  const lines = text ? text.replace(/\n$/, '').split('\n') : [];
+  el.innerHTML = lines.map(fmtLine).join('\n');
+  $('#ph').style.display = lines.length ? 'none' : 'block';
+  if(autoScroll && atEnd) el.scrollTop = el.scrollHeight;
+  logLen = text.length;
+}
+
+async function api(path, body){
+  const r = await fetch(path, body === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  return r.json();
+}
+
+/* ---- providers ---- */
+let provData = [];
+async function loadProviders(){
+  const d = await api('/api/providers');
+  provData = d.providers || [];
+  renderProviders();
+}
+function renderProviders(){
+  const q = ($('#provSearch').value || '').trim().toLowerCase();
+  const list = provData.filter(p => !q || String(p.id).toLowerCase().includes(q));
+  $('#providers').innerHTML = list.map(p => {
+    const builtin = p.type === 'quick';
+    const models = (p.models || []).length;
+    const status = builtin ? '内置 Quick 桌面端'
+      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + ((p.key || p.accounts) ? '已配置 key' : '未设置 key'));
+    return `<div class="listrow">
+      <div class="ico" style="background:${builtin?'linear-gradient(135deg,#4f7cff,#8a5cf6)':'linear-gradient(135deg,#1f9d55,#5bd08a)'}">${esc(String(p.id||'?')[0].toUpperCase())}</div>
+      <div class="meta"><div class="name">${esc(p.id)}</div><div class="sub">${esc(status)}</div></div>
+      <span class="badge ${p.enabled===false?'':'ok'}">${builtin?'内置':(p.enabled===false?'已停用':'已启用')}</span>
+      ${builtin?'':`<label class="switch"><input type="checkbox" data-tog="${esc(p.id)}" ${p.enabled!==false?'checked':''}><span class="track"></span></label>`}
+      <button class="chev" data-exp="${esc(p.id)}">›</button>
+    </div>
+    <div class="provdetail" id="pd_${esc(p.id)}" hidden>
+      base_url：<code>${esc(p.base_url || '-')}</code><br>
+      模型：<code>${esc((p.models || []).join(', ') || '未填（请求时用 id/模型名）')}</code>
+      ${builtin?'':`<br><button style="margin-top:8px" data-del="${esc(p.id)}">删除供应商</button>`}
+    </div>`;
+  }).join('') || '<div class="hint">没有匹配的供应商。</div>';
+  $$('#providers [data-exp]').forEach(b => b.onclick = () => {
+    const d = $('#pd_' + b.dataset.exp); if(d) d.hidden = !d.hidden;
+  });
+  $$('#providers [data-tog]').forEach(i => i.onchange = async () => {
+    await api('/api/providers/toggle', {id: i.dataset.tog, enabled: i.checked});
+    loadProviders();
+  });
+  $$('#providers [data-del]').forEach(b => b.onclick = async () => {
+    if(await askConfirm('删除供应商', '确认删除 ' + b.dataset.del + '？', '删除')){
+      await api('/api/providers/delete', {id: b.dataset.del}); loadProviders();
+    }
+  });
+}
+$('#provSearch').oninput = renderProviders;
+$('#btnProvAdd').onclick = async () => {
+  const p = {id: $('#provId').value.trim(), base_url: $('#provBase').value.trim(),
+             key: $('#provKey').value.trim(), type:'openai',
+             models: $('#provModels').value.split(',').map(s => s.trim()).filter(Boolean)};
+  if(!p.id || !p.base_url){ alert('id 和 base_url 必填'); return; }
+  const r = await api('/api/providers', p);
+  if(r.ok){
+    ['provId','provBase','provKey','provModels'].forEach(id => $('#'+id).value='');
+    updProvBtn(); loadProviders();
+  }
+  else alert(r.error || '添加失败');
+};
+function updProvBtn(){
+  const ok = !!$('#provId').value.trim() && !!$('#provBase').value.trim();
+  $('#btnProvAdd').disabled = !ok;
+}
+['provId','provBase'].forEach(id => $('#'+id).oninput = updProvBtn);
+updProvBtn();
+
+/* ---- requests ---- */
+async function loadRequests(){
+  const d = await api('/api/requests');
+  const rows = (d.requests||[]).slice().reverse();
+  $('#reqtable tbody').innerHTML = rows.map(x => `<tr>
+    <td class="muted">${fmtTime(x.ts)}</td><td>${esc(x.model||'')}</td><td>${esc(x.mode||'')}</td>
+    <td>${x.prompt_tokens||0}</td><td>${x.completion_tokens||0}</td>
+    <td>${((x.duration_ms||0)/1000).toFixed(1)}s</td><td>${x.status||''}</td></tr>`).join('');
+  $('#reqEmpty').style.display = rows.length ? 'none' : 'block';
+}
+
+/* ---- start / stop ---- */
+async function refresh(){
+  try{
+    const s = await api('/api/stats');
+    $$('[data-stat]').forEach(el => {
+      const k = el.dataset.stat; let v = s[k] || 0;
+      if(k === 'sent_bytes') v = fmtBytes(v);
+      else if(v) v = Number(v).toLocaleString();
+      el.textContent = v;
+    });
+    const r = await api('/api/running');
+    running = !!r.running;
+    $('#status').textContent = running ? ('运行中 · pid ' + (r.pid||'')) : '未启动';
+    $('#dot').classList.toggle('on', running);
+    $('#cards').classList.toggle('off', !running);
+    $('#ovSub').textContent = '本地 OpenAI 兼容中继 · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1') : '未启动');
+    $('#ovBadge').textContent = running ? '在线' : '离线';
+    $('#ovBadge').classList.toggle('ok', running);
+    $$('.js-toggle').forEach(b => { b.textContent = running ? '停止' : '启动中继'; b.classList.toggle('danger', running); b.classList.toggle('primary', !running); });
+    try{
+      const rq = await api('/api/requests');
+      $('#reqlist').innerHTML = (rq.requests||[]).slice(-5).reverse().map(x =>
+        `<div>${fmtTime(x.ts)} ${esc(x.model||'')} ↑${x.prompt_tokens||0} ↓${x.completion_tokens||0} ${((x.duration_ms||0)/1000).toFixed(1)}s</div>`).join('');
+    }catch(e){}
+  }catch(e){}
+  try{
+    const l = await api('/api/log');
+    if(l.text && l.text.length !== logLen) renderLog(l.text);
+    else if(!l.text && logLen) renderLog('');
+  }catch(e){}
+  setTimeout(refresh, 1000);
+}
+
+async function toggleServer(){
+  if(running){
+    if(await askConfirm('停止中继', '这会关闭本地中继进程，正在进行的对话会中断。', '停止')) await api('/api/stop');
+    return;
+  }
+  const p = String(cfg.QUICK_WS_PORT || '').trim();
+  const ok = /^\d+$/.test(p) && +p >= 1 && +p <= 65535;
+  const inp = document.querySelector('[data-k="QUICK_WS_PORT"]');
+  if(inp) inp.classList.toggle('bad', !ok);
+  if(!ok){ if(inp) inp.focus(); return; }
+  await api('/api/config', cfg); await api('/api/start', cfg);
+}
+$$('.js-toggle').forEach(b => b.onclick = toggleServer);
+
+$('#btnSelf').onclick = () => api('/api/probe', {flag:'--selftest'});
+$('#btnHs').onclick = () => api('/api/probe', {flag:'--handshake'});
+$('#btnProbe').onclick = async () => {
+  if(await askConfirm('真实提问会消耗额度', '这会向 Quick 发送一条真实消息并消耗少量额度，仅用于验证整条链路是否正常。', '确定提问'))
+    api('/api/probe', {flag:'--probe'});
+};
+$('#btnClear').onclick = () => api('/api/clearlog').then(() => renderLog(''));
+$('#btnCopy').onclick = () => navigator.clipboard.writeText($('#log').innerText);
+$('#btnCopyUrl').onclick = () => navigator.clipboard.writeText($('#baseurl').textContent);
+$('#autoScroll').onchange = e => autoScroll = e.target.checked;
+$('#btnQuit').onclick = async () => { await api('/api/quit'); window.close(); };
+window.addEventListener('beforeunload', () => {
+  try { navigator.sendBeacon('/api/quit', new Blob(['{}'], {type:'application/json'})); } catch(e){}
+});
+
+/* ---- modal ---- */
+let confirmResolve = null;
+function askConfirm(title, text, ok){
+  $('#mTitle').textContent = title || '确认';
+  $('#mText').textContent = text || '';
+  $('#mOk').textContent = ok || '确定';
+  return new Promise(r => { confirmResolve = r; $('#modal').hidden = false; $('#mCancel').focus(); });
+}
+function closeConfirm(v){
+  $('#modal').hidden = true;
+  if(confirmResolve){ confirmResolve(v); confirmResolve = null; }
+}
+$('#mCancel').onclick = () => closeConfirm(false);
+$('#mOk').onclick = () => closeConfirm(true);
+document.addEventListener('keydown', e => { if(e.key === 'Escape' && !$('#modal').hidden) closeConfirm(false); });
+
+/* ---- theme ---- */
+const savedTheme = localStorage.getItem('qr-theme');
+if(savedTheme === 'dark') document.body.classList.add('dark');
+$('#btnTheme').onclick = () => {
+  document.body.classList.toggle('dark');
+  localStorage.setItem('qr-theme', document.body.classList.contains('dark') ? 'dark' : 'light');
+};
+
+(async () => {
+  const c = await api('/api/config');
+  cfg = Object.assign({}, c); render(); refresh(); loadProviders();
+})();
+</script>
+</body>
+</html>'''
+
+
+def _page():
+    return (PAGE
+            .replace('%FIELDS%', json.dumps([[k, label, d, hint] for k, label, d, hint in FIELDS],
+                                            ensure_ascii=False))
+            .replace('%TOGGLES%', json.dumps([[k, label, desc, d] for k, label, desc, d in TOGGLES],
+                                             ensure_ascii=False)))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'quickrelay-ui'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _html(self):
+        body = _page().encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _body(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except Exception:
+            n = 0
+        raw = self.rfile.read(n) if n else b''
+        try:
+            return json.loads(raw.decode('utf-8', 'replace') or '{}')
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        if self.path in ('/', '/index.html'):
+            return self._html()
+        if self.path == '/api/config':
+            return self._send(STATE.cfg)
+        if self.path == '/api/stats':
+            return self._send(STATE.stats())
+        if self.path == '/api/providers':
+            return self._send(STATE.providers())
+        if self.path == '/api/running':
+            with STATE.lock:
+                proc = STATE.proc
+            run = bool(proc and proc.poll() is None)
+            return self._send({'running': run, 'pid': (proc.pid if run else 0)})
+        if self.path == '/api/log':
+            with STATE.lock:
+                text = ''.join(STATE.lines)
+            return self._send({'text': text})
+        if self.path == '/api/requests':
+            return self._send({'requests': STATE.requests(50)})
+        return self._send({'error': 'not found'}, 404)
+
+    def do_POST(self):
+        if self.path == '/api/config':
+            STATE.save(self._body())
+            return self._send({'ok': True})
+        if self.path == '/api/start':
+            STATE.save(self._body())
+            return self._send({'ok': STATE.spawn([], 'server')})
+        if self.path == '/api/stop':
+            return self._send({'ok': STATE.stop()})
+        if self.path == '/api/probe':
+            flag = str(self._body().get('flag') or '--selftest')
+            return self._send({'ok': STATE.spawn([flag], 'probe')})
+        if self.path == '/api/clearlog':
+            with STATE.lock:
+                STATE.lines.clear()
+            return self._send({'ok': True})
+        if self.path == '/api/providers':
+            try:
+                return self._send({'ok': True, 'provider': STATE.add_provider(self._body())})
+            except Exception as e:
+                return self._send({'ok': False, 'error': str(e)}, 400)
+        if self.path == '/api/providers/delete':
+            try:
+                STATE.del_provider(str(self._body().get('id') or ''))
+                return self._send({'ok': True})
+            except Exception as e:
+                return self._send({'ok': False, 'error': str(e)}, 400)
+        if self.path == '/api/providers/toggle':
+            b = self._body()
+            try:
+                return self._send({'ok': True, 'provider': STATE.toggle_provider(
+                    str(b.get('id') or ''), bool(b.get('enabled')))})
+            except Exception as e:
+                return self._send({'ok': False, 'error': str(e)}, 400)
+        if self.path == '/api/quit':
+            self._send({'ok': True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        return self._send({'error': 'not found'}, 404)
+
+
+def _open_app(url):
+    pf = [os.environ.get('PROGRAMFILES', r'C:\Program Files'),
+          os.environ.get('PROGRAMFILES(X86)', r'C:\Program Files (x86)'),
+          os.environ.get('LOCALAPPDATA', '')]
+    rel = [r'Microsoft\Edge\Application\msedge.exe',
+           r'Google\Chrome\Application\chrome.exe']
+    for base in pf:
+        if not base:
+            continue
+        for r in rel:
+            exe = os.path.join(base, r)
+            if os.path.exists(exe):
+                try:
+                    subprocess.Popen([exe, '--app=' + url, '--window-size=1040,780'],
+                                     creationflags=_NO_WINDOW)
+                    return True
+                except Exception:
+                    pass
+    try:
+        webbrowser.open(url)
+        return True
+    except Exception:
+        return False
+
+
+def main():
+    port = int(os.environ.get('QUICK_UI_PORT') or 0) or 0
+    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    url = 'http://127.0.0.1:%d/' % httpd.server_address[1]
+    print('quickrelay 界面: ' + url)
+    print('关闭：点窗口右上角关闭按钮（或页面里的「退出界面」），也可在本窗口按 Ctrl+C')
+    try:
+        _open_app(url)
+    except Exception:
+        pass
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        STATE.stop()
+        httpd.server_close()
+
+
+if __name__ == '__main__':
+    main()

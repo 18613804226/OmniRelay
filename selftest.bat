@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 rem ---------------------------------------------------------------
 rem  Offline check: syntax + parser assertions. No network needed.
 rem  ASCII only on purpose (Chinese text in a .bat breaks cmd.exe).
@@ -30,7 +30,7 @@ if not defined PY (
 echo python = %PY%
 echo.
 echo [1/2] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py"
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py"
 if errorlevel 1 (
   echo [ERROR] syntax error - send me the line number above.
   pause

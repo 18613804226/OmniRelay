@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 rem ---------------------------------------------------------------
 rem  Quick reverse proxy (python)   ASCII only on purpose:
 rem  Chinese text inside a .bat breaks cmd.exe parsing on a GBK
@@ -93,10 +93,10 @@ echo context   = %QUICK_CONTEXT_TOKENS% (auto = use the window the server report
 echo.
 
 echo [1/2] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py"
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py"
 if errorlevel 1 (
   echo.
-  echo [ERROR] quick_proxy.py has a syntax error - note the line number above.
+  echo [ERROR] one of the .py files has a syntax error - note the line number above.
   pause
   exit /b 1
 )
@@ -105,7 +105,7 @@ echo       ok
 echo.
 echo [2/2] starting proxy ...
 echo.
-"%PY%" "%~dp0quick_proxy.py"
+"%PY%" "%~dp0quick_proxy.py" --server
 echo.
 echo proxy stopped.
 pause

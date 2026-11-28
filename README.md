@@ -1,84 +1,125 @@
 # quickrelay
 
-**An OpenAI-compatible local relay for the Amazon Quick desktop app, so coding
-agents can actually drive their tools.**
+**给 Amazon Quick 桌面端做的 OpenAI 兼容本地中继，让编码 agent 真正能操作工具。**
 
-`quickrelay` listens on `http://127.0.0.1:8767/v1`, forwards each request to the
-Quick app's own WebSocket chat API, and translates the streamed plain-text answer
-back into OpenAI `tool_calls`. Point Kilo Code, Cline, Roo Code, Continue or any
-other OpenAI-compatible agent at it and the model starts reading and editing
-files instead of answering "I can't see your device".
+`quickrelay` 监听 `http://127.0.0.1:8767/v1`，把每个请求转发到 Quick 应用自身的
+WebSocket 聊天 API，再把流式返回的纯文本答案翻译成 OpenAI 的 `tool_calls`。把
+Kilo Code、Cline、Roo Code、Continue 或任何其他 OpenAI 兼容 agent 指向它，模型
+就会开始读写文件，而不是回一句「我看不到你的设备」。
 
-Pure Python standard library — no `pip install` for the relay itself.
+纯 Python 标准库实现——中继本身不需要 `pip install`。
 
 ```
-  agent (Kilo Code, Cline, ...)          quickrelay                  Quick desktop app
+  agent（Kilo Code、Cline 等）          quickrelay                  Quick 桌面端
   ─────────────────────────────          ──────────                  ─────────────────
-  POST /v1/chat/completions   ──────►    prompt builder   ──────►    wss://…/streaming/quickwork-chat-bidirectional-stream
-  ◄────── SSE text + tool_calls          frame decoder    ◄──────    text_delta / turn_usage / text_complete
+  POST /v1/chat/completions   ──────►    提示词构建       ──────►    wss://…/streaming/quickwork-chat-bidirectional-stream
+  ◄────── SSE 文本 + tool_calls          帧解码           ◄──────    text_delta / turn_usage / text_complete
 ```
 
 ---
 
-## Why this exists
+## 为什么需要它
 
-The Quick desktop app is a chat client: it talks to the service over a WebSocket
-and renders Markdown. A coding agent needs the opposite shape — an HTTP endpoint
-that returns `tool_calls`, so the agent loop can run `read`, `grep`, `edit`,
-`bash`.
+Quick 桌面端是个聊天客户端：它通过 WebSocket 和服务通信，把内容渲染成 Markdown。
+编码 agent 需要的恰好是另一种形态——一个返回 `tool_calls` 的 HTTP 端点，这样
+agent 循环才能执行 `read`、`grep`、`edit`、`bash`。
 
-Bridging those two shapes is mostly translation work, plus three protocol facts
-that are easy to get wrong and cost days to discover:
+把这两种形态接起来主要是翻译工作，外加三个容易踩错、一旦踩错要花好几天才能
+发现的协议事实：
 
-1. **One message frame is hard-capped at 64 KB.** Larger `user_message` frames are
-   rejected with `FrameTooLarge`; nothing is delivered. There is no chunked
-   variant of the frame type.
-2. **The server keeps the thread.** After the first turn you only have to send
-   the *new* tail. Resending the whole history made the model repeat itself and
-   made every turn slow.
-3. **The token in the WebSocket URL is opaque and short-lived (~1 hour).** The app
-   keeps a refreshable copy in the Windows Credential Manager, so the relay reads
-   it from there instead of asking you to re-capture every hour.
+1. **单条消息帧硬上限 64 KB。** 更大的 `user_message` 帧会被 `FrameTooLarge`
+   拒绝，什么都不会送达；该帧类型也没有分块变体。
+2. **服务端保存着 thread。** 第一轮之后只需要发送**新增的那一小段**。重发完整
+   历史会让模型复读，而且每一轮都很慢。
+3. **WebSocket URL 里的令牌不透明且短命（约 1 小时）。** 应用会在 Windows 凭据
+   管理器中保存一份可续期的副本，所以中继从那里读取，而不是要求你每小时重新抓包。
 
-See [`docs/protocol.md`](docs/protocol.md) for the frame types and the numbers
-behind each of these.
+帧类型和上述数字的依据见 [`docs/protocol.md`](docs/protocol.md)。
 
 ---
 
-## Requirements
+## 代码结构
+
+| 文件 | 作用 |
+|---|---|
+| `quick_proxy.py` | 命令行入口，只负责导入运行时并调用 `main()`；`.bat` 和 PyInstaller 的入口保持不变 |
+| `qr_runtime.py` | HTTP/SSE 服务、WebSocket 帧、提示词构建、工具调用解析与压缩 |
+| `qr_common.py` | 共享的路径、环境配置、日志、发送状态和 HTTP 小工具 |
+| `qr_auth.py` | 凭据读取、连接配置、access token 读取与续期 |
+| `qr_diagnostics.py` | 离线 `selftest` 和只读探针（`--probe`、`--authscan` 等） |
+| `qr_protocols.py` | Anthropic Messages / OpenAI Responses / Gemini → OpenAI Chat 的协议翻译 |
+| `qr_providers.py` | 多上游 Provider 抽象（quick / 任意 openai 兼容 URL） |
+| `qr_agents.py` | 把 base URL/model 写进 Kilo Code、Cline 的配置（保留注释） |
+| `qr_ui.py` | HTML 图形界面（参考 Magpie：概览/配置/供应商/用量/说明） |
+
+`qr_runtime.py` 在定义完成后导入 `qr_auth`；`qr_diagnostics` 由 `main()` 按需导入。
+`qr_auth` / `qr_diagnostics` 通过 `qr_common` 共享路径、日志和发送状态，因此两个
+模块都可以被单独 `import`。PyInstaller 会沿 import 自动把 `qr_*.py` 打进同一个 exe。
+
+---
+
+## 环境要求
 
 | | |
 |---|---|
-| OS | Windows 10/11 (Credential Manager + DPAPI paths are Windows-only) |
-| Python | 3.10 or newer, no third-party packages for the relay |
-| App | the Quick desktop app, signed in with **your own** account |
-| mitmproxy | `pip install mitmproxy` — one-time capture only |
+| 操作系统 | Windows 10/11（凭证管理器 + DPAPI 路径仅 Windows 支持） |
+| Python | 3.10 或更新版本，中继不需要任何第三方包 |
+| 应用 | Quick 桌面端，并登录过**你自己的**账号 |
+| mitmproxy | `pip install mitmproxy`——**可选**，仅当凭据管理器里没有 Quick 凭据时才需要抓一次 |
 
-## Quick start
+## 快速开始
+
+**登录过 Quick 桌面端就不用抓包。** 凭据管理器里存着 `tenant_url`、可续期的
+`refresh_token` 和 `client_id`/`client_secret`，中继会自己拼出 WebSocket 地址
+（`tenant_url` + 固定 ws 路径 + 凭据令牌），并在令牌快过期时用 OIDC 续期。
+`handshake.bat` 能验证这条路：
+
+```bat
+handshake.bat
+```
+
+输出 `HANDSHAKE OK` 就直接跳第 3 步。只有凭据管理器里确实没有 Quick 凭据时
+（从没登录过、或手动清过），才需要抓一次包：
 
 ```bat
 pip install mitmproxy
 ```
 
-1. **Capture credentials once.** Double-click `capture\refresh-auth.bat`. It sets
-   the Windows proxy to `127.0.0.1:8888`, starts `mitmdump`, then asks you to quit
-   the app, start it again and send any message. That handshake rewrites
-   `quick-auth.json` in the repo root.
-2. **Check the parsers offline.** Double-click `selftest.bat` — syntax check plus
-   the parser and send-state assertions, no network, no quota.
-3. **Start the relay.** Double-click `start.bat`. It listens on
-   `127.0.0.1:8767`. Keep the window open; it *is* the proxy.
-4. **Point your agent at it.**
+然后双击 `capture\refresh-auth.bat`——它把 Windows 代理设为 `127.0.0.1:8888`，
+启动 `mitmdump`，要求你退出应用、重新打开，并随便发一条消息。这次握商会重写
+仓库根目录下的 `quick-auth.json`。
 
-   | field | value |
+1. **离线检查解析器。** 双击 `selftest.bat`——包括语法检查以及解析器和发送状态的
+   断言，不联网、不消耗额度。
+2. **启动中继。** 两种方式任选其一：
+
+   * **图形界面（推荐手动调参）**：双击 `ui.bat`，或打包后的 `quick-ui.exe`。
+     优先用 Edge/Chrome 的「应用模式」弹出一个无地址栏的独立窗口（像桌面程序），
+     没有浏览器时回退默认浏览器；关闭窗口即退出。可改端口、`agent_mode`、超时、
+     单帧上限、增量/自动凭据/复用连接等，点「启动中继」拉起服务，「停止」关掉；
+     深色日志区实时显示子进程输出，顶部卡片显示请求数、输入/输出 tokens、上下文
+     窗口、已发送字节、线程数；另有「离线自检」「握手探针」「真实提问」按钮。
+     配置存在同目录 `quick-ui.json`。
+   * **命令行**：双击 `start.bat`，或在仓库根目录执行：
+
+     ```powershell
+     python quick_proxy.py            # 默认打开图形界面
+     python quick_proxy.py --server   # 无界面，直接跑中继
+     ```
+
+   它监听 `127.0.0.1:8767`（端口可在界面或 `start.bat` 改）。保持窗口/界面开着；
+   它**就是**代理本身。
+3. **把 agent 指向它。**
+
+   | 字段 | 值 |
    |---|---|
    | provider | OpenAI Compatible |
    | base URL | `http://127.0.0.1:8767/v1` |
-   | model | `smart` (or anything — it is passed through) |
-   | API key | any non-empty string |
+   | model | `smart`、`balance` 等——透传为 Quick 的 `agent_mode` |
+   | API key | 任意非空字符串 |
 
-5. **Watch it work.** `quick-proxy.log` sits next to `quick-auth.json`. When a turn
-   is healthy you see:
+4. **看它工作。** `quick-proxy.log` 和凭据文件在同一目录。一轮对话
+   正常时日志里会出现：
 
    ```
    send mode=full  hist=7617 bytes delta=7617 bytes
@@ -86,122 +127,178 @@ pip install mitmproxy
    prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
    ```
 
-## What it does to make a chat model behave like an agent
+## 它如何让聊天模型表现得像 agent
 
-* **Tool contract in the prompt.** The agent's tool list is turned into a compact
-  block; the model is asked to answer with
-  `<<<TOOL_CALL>>>{"name":…,"arguments":{…}}<<<END>>>`. Several fallbacks are
-  parsed too (XML-ish calls, patch blocks, `=== READ: path ===` markers), because
-  a chat model will not always honour the format.
-* **Plain-text file protocol.** If the model insists on narrating file contents,
-  `=== FILE: path === … === END FILE: path ===` blocks are converted into
-  `write` tool calls.
-* **Incremental sending.** Thread state (session id, bytes already sent, sha1 of
-  that prefix) is persisted to `quick-send-state.json`. Each turn sends only the
-  new tail. If the prefix no longer matches — the agent rewrote its history, or
-  the thread expired — a *new* thread is opened and the full history is sent once,
-  never appended twice.
-* **The 64 KB limit is handled without summarising code.** When one turn's new
-  content does not fit in a frame, the relay sends the first N lines and appends a
-  note telling the model to re-read the remainder with its own `read` tool.
-  Summarising a file the model is about to edit is worse than sending less of it:
-  the model then rewrites code it never saw.
-* **Compression is a last resort**, used only for history bubbles that carry no
-  tool results (and for a pasted request that alone exceeds the frame). It is
-  chunked, cached by sha1, and never truncates mid-thought.
-* **Images.** Screenshots in the conversation are uploaded as attachments, keyed
-  by `(thread, sha256)` so a 130 KB image is not re-uploaded on every tool round.
+* **提示词里的工具契约。** agent 的工具列表会被转成一段紧凑的说明，要求模型用
+  `<<<TOOL_CALL>>>{"name":…,"arguments":{…}}<<<END>>>` 的形式作答。此外还会解析
+  多种兜底格式（类 XML 调用、patch 块、`=== READ: path ===` 标记），因为聊天模型
+  并不总会守格式。
+* **纯文本文件协议。** 如果模型坚持把文件内容直接叙述出来，
+  `=== FILE: path === … === END FILE: path ===` 这样的块会被转换成 `write`
+  工具调用。
+* **增量发送。** thread 状态（session id、已发送字节数、这段前缀的 sha1）会持久化
+  到 `quick-send-state.json`。每轮只发送新增的尾部。如果前缀对不上——agent 重写了
+  自己的历史，或者 thread 过期了——就**新开**一个 thread 并完整发送一次历史，
+  绝不重复追加。
+* **处理 64 KB 限制时不摘要代码。** 当某一轮的新内容装不进一帧时，中继会发送前
+  N 行，并附加说明让模型用自己的 `read` 工具重新读取剩余部分。摘要一份模型马上
+  就要编辑的文件，比少发一点更糟：模型会重写它从没见过的代码。
+* **不把文件内容粘贴进提示词。** 有读写工具时只给路径，模型自己用 `read` 取原文；
+  用户粘贴的文本原样发送，只去掉内联的图片/base64（它们已作为附件上传）。
+* **压缩是最后手段**，只用于不携带工具结果的历史气泡（以及单条就超出帧上限的
+  粘贴内容）。压缩按块进行、按 sha1 缓存，绝不会在思路中途截断。
+* **图片。** 对话里的截图会作为附件上传，按 `(thread, sha256)` 去重，所以一张
+  130 KB 的图片不会在每一轮工具调用时重复上传。
 
-## Configuration
+## 配置
 
-Everything lives in `start.bat`; the defaults are the ones that survived real
-sessions. The ones you are likely to touch:
+所有配置都在 `start.bat` 里；默认值是经过真实会话检验后留下来的。你大概率会动
+到的几项：
 
-| variable | default | meaning |
+| 变量 | 默认值 | 含义 |
 |---|---|---|
-| `QUICK_WS_PORT` | `8767` | listen port |
-| `QUICK_WS_TIMEOUT` | `120000` | ms per turn before `stop_generation` is sent |
-| `QUICK_AGENT_MODE` | `smart` | `smart` = the app's routed model |
-| `QUICK_THINKING` | `medium` | thinking budget hint |
-| `QUICK_DELTA` | `1` | incremental sending; `0` = resend everything every turn |
-| `QUICK_AUTO_TOKEN` | `1` | read the access token from the Credential Manager |
-| `QUICK_HIST_CHARS` | `1200000` | history size that triggers one compaction |
-| `QUICK_CONTEXT_TOKENS` | `auto` | what `/v1/models` reports; `auto` = the window the server reports, capped at 200000 |
-| `QUICK_MAX_BYTES` | `60000` | soft byte budget per prompt (62.5 KB hard limit upstream) |
-| `QUICK_WORKSPACE` | *unset* | optional folder to inline into the first turn; leave unset and the model reads files with its own tools |
-| `QUICK_KEEPALIVE` | `0` | reuse one WebSocket per thread (skips TLS + handshake) |
+| `QUICK_WS_PORT` | `8767` | 监听端口 |
+| `QUICK_WS_TIMEOUT` | `120000` | 每轮超时（毫秒），超时后发送 `stop_generation` |
+| `QUICK_AGENT_MODE` | `smart` | 默认模型模式；请求里的 `model` 字段优先（填 `balance` 即切换） |
+| `QUICK_THINKING` | `medium` | 思考预算提示 |
+| `QUICK_DELTA` | `1` | 增量发送；`0` = 每轮重发全部历史 |
+| `QUICK_AUTO_TOKEN` | `1` | 从凭据管理器读取 access token 并续期；没有抓包文件时还会用它合成连接地址 |
+| `QUICK_HIST_CHARS` | `1200000` | 触发一次历史压缩的历史大小 |
+| `QUICK_CONTEXT_TOKENS` | `auto` | `/v1/models` 上报的上下文窗口；`auto` = 用服务端自报的窗口，上限 200000 |
+| `QUICK_MAX_BYTES` | `60000` | 每个提示词的软字节预算（上游硬上限 62.5 KB） |
+| `QUICK_WORKSPACE` | *未设置* | 可选：第一轮内联进提示词的目录；不设置时模型用自己的工具读取文件 |
+| `QUICK_KEEPALIVE` | `0` | 每个 thread 复用一条 WebSocket（省掉 TLS + 握手） |
 
-## Diagnostics
+## 诊断
 
-Every probe is read-only unless it says otherwise; none of them touch your files.
+除特别说明外，每个探针都是只读的；它们都不会碰你的文件。
 
-| command | what it tells you |
+| 命令 | 它能告诉你什么 |
 |---|---|
-| `handshake.bat` | 3 s: can we open the socket and `session_connect`? No prompt, no quota |
-| `probe.bat` | one real question end-to-end (small quota cost) |
-| `deltaprobe.bat` | does the server really remember the thread? (asks it to recall a number across two turns) |
-| `tokenrefresh.bat` | reads the Credential Manager blob and prints the token shape |
-| `credprobe.bat` | dumps the credential structure with values masked |
-| `authscan.bat` | where credentials live on this machine, and what is in the Credential Manager |
-| `ctxprobe.bat` | bisects how many characters fit in one frame (currently 64 KB) |
-| `selftest.bat` | offline parser + state-machine assertions |
+| `handshake.bat` | 3 秒内：能否打开 socket 并完成 `session_connect`？不发提示词，不耗额度 |
+| `probe.bat` | 端到端问一个真实问题（消耗少量额度） |
+| `deltaprobe.bat` | 服务端真的记得这个 thread 吗？（要求它跨两轮回忆一个数字） |
+| `tokenrefresh.bat` | 读取凭据管理器中的 blob 并打印令牌结构 |
+| `credprobe.bat` | 导出凭据结构，敏感值打码 |
+| `authscan.bat` | 凭据在这台机器上的位置，以及凭据管理器里有什么 |
+| `ctxprobe.bat` | 二分测出单帧能装多少字符（目前是 64 KB） |
+| `selftest.bat` | 离线解析器 + 状态机断言 |
 
-## Packaging
+## 用量统计
 
-`build-exe.bat` does a syntax check, installs PyInstaller if needed, then builds
-`dist\quick-proxy.exe` with `--onefile`. Put that exe next to `quick-auth.json`
-and double-click it; the credential lookup still works because the exe searches
-its own folder and up to three levels up.
+每轮结束会累计请求数、输入/输出 token、上下文窗口、已发送字节和线程数：
 
-What it does *not* remove: the Credential Manager dependency (that is the point —
-it is how the token stays fresh).
+* 界面顶部卡片实时显示（每秒轮询）。
+* `GET http://127.0.0.1:8767/v1/stats` 返回同一份 JSON，方便脚本/客户端读取。
+* 同时落盘 `quick-stats.json`（同目录），界面在服务未启动时也能显示上次数据。
+* 每条请求另记 `quick-requests.jsonl`（时间、模型、模式、输入/输出 tokens、耗时），
+  `GET /v1/requests?n=50` 读取最近 N 条，界面「用量统计」下方显示最近 6 条。
 
-## Known limits
+注意：Quick 的 `turn_usage` token 数不是真值（30 KB 提示词会报 `input_tokens=4`），
+界面在数值过小时按 3 字符≈1 token 估算；`context_window` 是服务端真实值。
 
-* **64 KB per message.** Hard upstream limit. The relay splits around it, but very
-  large single files still cost an extra `read` round.
-* **The token dies after ~1 h** if the app is not running to refresh it. With
-  `QUICK_AUTO_TOKEN=1` the relay rides on whatever the app stored; if the app has
-  been closed for longer than the token lifetime, re-run `capture\refresh-auth.bat`.
-* **`turn_usage` token counts are not real** (an `input_tokens` of `4` for a 30 KB
-  prompt). Do not build budget logic on them; `context_window` in the same frame
-  *is* real.
-* **Windows-only** for the credential helpers. The proxy core is portable, but the
-  auth path assumes the Credential Manager.
-* **This is a reverse-engineered client.** A change on the service side can break
-  it; the probes exist so you can tell *which* layer broke.
+## 兼容的客户端
 
-## Legal
+中继实现的是标准 OpenAI 接口（`/v1/models`、`/v1/chat/completions`、SSE 流式、
+`tool_calls`），任何支持「自定义 base URL + API Key」的客户端都能接：
 
-Unofficial, not affiliated with or endorsed by Amazon. It is a protocol bridge for
-interoperability, built by observing a client the author already had installed.
-You need your own account; nothing here grants access to anything you could not
-already use. No credentials, tokens or account data are included in this
-repository — `.gitignore` blocks the files the app produces. You are responsible
-for complying with the terms of any service you point this at. Provided as-is,
-no warranty.
+Kilo Code、Cline、Roo Code、Continue 等。填：
 
-MIT licensed — see [LICENSE](LICENSE).
+| 字段 | 值 |
+|---|---|
+| base URL | `http://127.0.0.1:8767/v1` |
+| API key | 任意非空字符串 |
+| model | `smart` / `balance`（透传为 Quick 的 `agent_mode`） |
 
----
+多协议端点（由 `qr_protocols.py` 翻译到内部 OpenAI 链路，流式/工具调用都支持）：
 
-## 中文速览
+| 客户端协议 | 端点 |
+|---|---|
+| OpenAI Chat | `/v1/chat/completions` |
+| Anthropic Messages | `/v1/messages`、`/v1/messages/count_tokens` |
+| OpenAI Responses | `/v1/responses`（支持 `previous_response_id` 续接） |
+| Google Gemini | `/v1beta/models/<model>:generateContent`、`:streamGenerateContent`、`:countTokens`、`/v1beta/models` |
 
-`quickrelay` 把 Amazon Quick 桌面端已经登录的那个模型，包成一个本地
-**OpenAI 兼容接口**（`http://127.0.0.1:8767/v1`），并把它吐出的纯文本翻译成
-`tool_calls`，于是 Kilo Code / Cline 这类 agent 能真正读文件、改代码，而不是回一句
-「我看不到你的设备」。
+已覆盖：`tool_choice`（auto/any/tool/required/none）、`stop_sequences`、`generationConfig`
+（temperature/topP/maxOutputTokens/stop）、Responses 完整流式事件、Gemini 模型列表与
+token 计数。
 
-三步用起来：
+一键把中继写进 Agent 配置（只改一个键，保留注释/顺序，原子写）：
 
-1. `pip install mitmproxy`，双击 `capture\refresh-auth.bat` 抓一次凭据（退出 Quick
-   → 重开 → 随便发一句话）。
-2. 双击 `selftest.bat` 做离线自检，再双击 `start.bat` 起服务，**窗口不能关**。
-3. 在 Kilo 里选「OpenAI Compatible」，Base URL 填 `http://127.0.0.1:8767/v1`，
-   模型填 `smart`，API Key 随便填。
+```powershell
+python quick_proxy.py --setup-agent kilo    # Kilo Code
+python quick_proxy.py --setup-agent cline   # Cline
+```
 
-三个关键实现细节：增量发送（每轮只发新增，服务端自己接历史）、单条消息 64 KB
-硬限（超了就分段发并让模型用 `read` 自己补齐，**不摘要代码**）、令牌从 Windows
-凭据管理器读取（Quick 自己会续，不用每小时重抓）。
+多上游 Provider：`quick-providers.json`（默认只有内置 Quick）。加一个 openai 兼容上游：
 
-仅供学习协议用。请用你自己的账号，遵守服务条款；仓库里不含任何凭据。
+```json
+{"default":"quick","providers":[
+  {"id":"quick","type":"quick"},
+  {"id":"deepseek","type":"openai","base_url":"https://api.deepseek.com/v1","key":"sk-…"}
+]}
+```
+
+之后请求 model 填 `deepseek/deepseek-chat` 即走该上游；不填前缀走 default。
+
+多账号轮询（401/403/429/5xx 自动换下一个）：
+
+```json
+{"id":"deepseek","type":"openai","base_url":"https://api.deepseek.com/v1",
+ "accounts":[{"key":"sk-…"},{"key":"sk-…"}]}
+```
+
+可选 TLS（给 WPS 灵犀/QCoder 这类写死域名的客户端做反代时用）：
+
+```powershell
+$env:QUICK_TLS_CERT="C:\\path\\cert.pem"; $env:QUICK_TLS_KEY="C:\\path\\key.pem"
+python quick_proxy.py --server
+```
+
+再把 hosts 里对应域名指到 `127.0.0.1`，客户端信任该证书即可。
+
+若某客户端只认 `/v1` 结尾或要求 `/chat/completions` 全路径，按它的填写规则调整即可；
+协议层无需改动。
+
+**通用适配**：任何 POST 路径都会尝试解析 `messages` / `input` / `prompt` / `query` /
+`content`，能对上就直接服务；认不出的请求会把路径和字段记到 `quick-client.jsonl`
+（与 `quick-proxy.log` 同目录），照着它补一个固定适配即可。
+
+## 打包
+
+`build-exe.bat` 会先做语法检查，按需安装 PyInstaller，然后构建两个产物：
+
+* `dist\quick-proxy.exe`：中继本体（`--onefile` 控制台程序）。
+* `dist\quick-ui.exe`：配置界面（`--onefile --noconsole`）。
+
+把两个 exe 放同一目录，双击 `quick-ui.exe` 即可——界面会自动拉起旁边的
+`quick-proxy.exe`，目标机不需要装 Python。机器上登录过 Quick 桌面端时，凭据
+从凭据管理器自动读取；若放了 `quick-auth.json`，exe 会搜索自己所在目录及最多
+三层上级目录。
+
+它**不能**去掉的东西：对凭据管理器的依赖（这正是设计目的——令牌靠它保持新鲜）。
+
+## 已知限制
+
+* **单条消息 64 KB。** 上游硬限制。中继会绕开它分段发送，但特别大的单个文件仍会
+  多花一轮 `read`。
+* **令牌约 1 小时后失效**，除非应用在运行并刷新它。`QUICK_AUTO_TOKEN`（默认开）
+  会从凭据管理器读取并续期；只有凭据管理器里没有 Quick 凭据时才需要跑一次
+  `capture\refresh-auth.bat`。
+* **`turn_usage` 里的 token 计数不是真的**（30 KB 的提示词会报
+  `input_tokens` 为 `4`）。不要基于它做预算逻辑；同一帧里的 `context_window`
+  **是**真实的。
+* **仅 Windows 支持凭据相关功能。** 代理核心本身可移植，但认证路径假定存在
+  凭据管理器。
+* **这是一个逆向实现的客户端。** 服务端一旦改动就可能失效；这些探针的存在就是
+  为了让你判断**哪一层**坏了。
+
+## 法律声明
+
+非官方项目，与 Amazon 无关联，也未获其认可。它是为了互操作性而构建的协议桥，
+通过观察作者已安装的客户端实现。你需要自己的账号；本项目不会授予你任何你本来
+无法使用的访问权限。仓库中不包含任何凭据、令牌或账号数据——`.gitignore` 会
+拦截应用生成的文件。你有责任遵守你所指向的任何服务的条款。按现状提供，不附带
+任何担保。
+
+MIT 许可——见 [LICENSE](LICENSE)。
