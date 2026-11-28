@@ -83,13 +83,91 @@ def selftest():
     check('guardrail-safe instruction has no injection words',
           'ignore' not in edit_instruction(['a.ts']).lower())
 
-    tip = tools_instruction(tools)
-    check('instruction carries the read mark', '=== READ:' in tip)
-    check('instruction carries the file block', '=== FILE:' in tip)
-    check('instruction claims no device access',
-          '直接读写' not in tip and '文件夹授权' in tip)
-    check('instruction avoids jailbreak phrasing',
+    # ---- magpie 工具协议（tools.mjs buildToolPreamble）----
+    norm = mg_normalize_tools(tools)
+    tip = mg_build_tool_preamble(norm, 'auto')
+    check('preamble carries the magpie header', '[Client tool calling]' in tip)
+    check('preamble shows the block format',
+          MG_OPEN_TAG + '{"name":"<tool_name>","arguments":{<json arguments>}}' + MG_CLOSE_TAG in tip)
+    check('preamble lists the declared tools',
+          '- read: ' in tip and '- write: ' in tip and '- edit: ' in tip
+          and '"filePath":{"type":"string"}' in tip)
+    check('preamble carries the after-tool-result rule',
+          'after a [tool_result …] message arrives, continue the task in plain text;' in tip)
+    check('preamble avoids the old gaslighting phrasing',
+          '不需要文件夹授权' not in tip and '直接读写' not in tip)
+    check('preamble avoids jailbreak phrasing',
           len(tip) > 120 and 'ignore' not in tip.lower() and 'never say' not in tip.lower())
+    rem = mg_build_tool_preamble(norm, 'auto', reminder=True)
+    check('reminder is short and names the tools',
+          '[Client tool calling — reminder]' in rem and 'read, write, edit' in rem and len(rem) < 600)
+    forced = mg_build_tool_preamble(
+        norm, {'type': 'function', 'function': {'name': 'read'}}, reminder=True)
+    check('a forced tool is stated in the reminder',
+          'This request requires the client tool "read" — reply with only its '
+          + MG_OPEN_TAG + ' block.' in forced)
+    compact = mg_build_tool_preamble(norm, 'auto', compact=True)
+    check('compact preamble keeps parameter names',
+          '- read(filePath?: string, offset?: integer)' in compact, compact[:200])
+    names_only = mg_build_tool_preamble(norm, 'auto', names_only=True)
+    check('names-only preamble is the last resort',
+          '- read\n- write\n- edit' in names_only and 'parameters:' not in names_only)
+
+    # ---- magpie 回复解析（tools.mjs createToolCallParser）----
+    def parsed(text):
+        p = MgToolCallParser()
+        r = p.push(text)
+        e = p.end()
+        return r['text'] + e['text'], p.calls, e['dropped']
+
+    block = MG_OPEN_TAG + '{"name":"read","arguments":{"filePath":"D:/p/a.ts"}}' + MG_CLOSE_TAG
+    vis, calls, dropped = parsed('先看一下\n' + block + '\n再看这个')
+    check('one tool_call block -> 1 call, block removed from text',
+          vis == '先看一下\n\n再看这个' and not dropped
+          and calls == [{'name': 'read', 'arguments': {'filePath': 'D:/p/a.ts'}}],
+          '%r %r %r' % (vis, calls, dropped))
+    vis, calls, dropped = parsed(
+        MG_OPEN_TAG + '{"name":"read","arguments":{"filePath":"has ' + MG_CLOSE_TAG + ' inside"}}'
+        + MG_CLOSE_TAG)
+    check('a close tag inside a JSON string does not end the block',
+          len(calls) == 1 and calls[0]['arguments'] == {'filePath': 'has ' + MG_CLOSE_TAG + ' inside'},
+          repr(calls))
+    vis, calls, dropped = parsed(MG_OPEN_TAG + '{"name":"read","arguments":{"filePath":"cut off')
+    check('an unterminated block is dropped and reported', calls == [] and dropped == 'unterminated')
+    vis, calls, dropped = parsed(MG_OPEN_TAG + '{"name":"read","arguments":{' + MG_CLOSE_TAG + ' tail')
+    check('an invalid block is reported as invalid', calls == [] and dropped == 'invalid')
+    # 标签和 JSON 被流式切成任意片段，结果必须和整段一次喂进去一样
+    whole = (block + ' ' + MG_OPEN_TAG
+             + '{"name":"write","arguments":{"filePath":"b.ts","content":"x\\n y"}}' + MG_CLOSE_TAG)
+    p = MgToolCallParser()
+    vis_parts = [p.push(whole[i:i + 3])['text'] for i in range(0, len(whole), 3)]
+    e = p.end()
+    check('chunked feeding parses the same calls',
+          len(p.calls) == 2 and p.calls[1]['arguments'] == {'filePath': 'b.ts', 'content': 'x\n y'}
+          and ''.join(vis_parts) + e['text'] == ' ' and not e['dropped'],
+          '%r %r' % (p.calls, ''.join(vis_parts) + e['text']))
+    s = MgSourcesStripper()
+    out = s.push('答 <sources>[1](mem://a) [2](mem://b)</sources> 案') + s.end()
+    check('a citations-only <sources> block is stripped', out == '答  案', repr(out))
+
+    # ---- 工具协议走正文（上游：没有 client-tool 通道，只能放进 user_message.text）；
+    # 客户端的 system 文本 + Calling context 走 custom_prompt（translate.mjs setInstructions）----
+    frame = build_user_message('body ' + tip, {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'smart',
+                              system='SYS PROMPT', custom=MG_CALLING_CONTEXT_TOOLS)
+    fp = frame['payload']
+    check('tool contract travels in the message body', '[Client tool calling]' in fp['text'])
+    check('custom_prompt = calling context + client system text, system_prompt points at it',
+          fp.get('custom_prompt') == MG_CALLING_CONTEXT_TOOLS + '\n\n' + 'SYS PROMPT'
+          and fp.get('system_prompt') == 'Follow the application instructions supplied for this turn.'
+          and 'SYS PROMPT' not in fp['text'])
+    check('web search is off on tool turns', fp.get('web_search_enabled') is False)
+    plain = build_user_message('hi', {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'smart')['payload']
+    check('a request without instructions -> custom_prompt stays None',
+          plain.get('custom_prompt') is None and 'system_prompt' not in plain)
+    LAST_CLIPPED['v'] = False
+    build_user_message('x' * 59000, {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'smart',
+                       system='S' * 30000, custom='ctx')
+    check('an oversize system text is clipped to the remaining frame', bool(LAST_CLIPPED['v']))
 
     calls = parse_read_marks('=== READ: D:/p/src/App.tsx ===', tools)
     check('read mark -> read call',
@@ -105,8 +183,6 @@ def selftest():
                             '<option description="x">1. A</option>\n</decision>')
     check('quick widget markup removed',
           'decision' not in w.lower() and 'option' not in w.lower() and '改好了' in w)
-    check('CANT_SEE catches the refusal', bool(CANT_SEE.search('我仍然读不到你的设备')))
-    check('CANT_SEE ignores normal prose', not CANT_SEE.search('改好了，见下面代码'))
 
     # ---- 压缩：切要无损，压要能压得动，压不动必须留原文 ----
     check('nbytes counts utf-8 bytes', nbytes('中文') == 6)
@@ -155,22 +231,212 @@ def selftest():
         check('compress_history fits the room', nbytes(short_hist) <= 4000,
               'got %d' % nbytes(short_hist))
 
-    # ---- 超过 64 KB 的那一轮：切段 + 要求重读，而不是交给模型摘要 ----
-    big = '\n'.join('line %05d %s' % (i, 'x' * 60) for i in range(1500))
-    head, lines = split_delta(big, 20000, True)
-    check('a too-large delta is split, not summarised',
-          lines > 0 and nbytes(head) <= 20000, 'lines=%d bytes=%d' % (lines, nbytes(head)))
-    check('the split keeps the original head verbatim',
-          big.startswith(head.split('\n=== 这一段没有发完')[0].rstrip('\n')),
-          head[:60].replace('\n', ' '))
-    check('the split tells the model to read the rest',
-          '用 read 把没看到的部分' in head and ('第 %d 行开始' % (lines + 1)) in head)
-    keep, lines2 = split_delta(big, 400000, True)
-    check('a delta that fits is left untouched',
-          lines2 == 0 and keep == big)
-    check('no tools means no fake resume hint',
-          ('用 read ' not in split_delta(big, 20000, False)[0])
-          and ('重新提供一次' in split_delta(big, 20000, False)[0]))
+    # ---- magpie 对话渲染（translate.mjs renderTranscript / renderDelta）----
+    convo = [
+        {'role': 'user', 'content': '把弹窗的布局优化一下'},
+        {'role': 'assistant', 'content': '看一下', 'tool_calls': [
+            {'id': 'c1', 'type': 'function',
+             'function': {'name': 'read', 'arguments': '{"filePath":"a.ts"}'}}]},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'export function SettingsModal(){return null}'},
+        {'role': 'user', 'content': '就这个文件'},
+    ]
+    t = mg_render_transcript(convo, '')
+    check('transcript: the last user turn is bare',
+          t.endswith('就这个文件') and 'user: 就这个文件' not in t)
+    check('transcript: earlier turns are prefixed and headed',
+          '[conversation so far]\nuser: 把弹窗的布局优化一下\n\n' in t, t[:80])
+    check('transcript: the assistant line carries its call',
+          'assistant: 看一下\n[called tool read({"filePath":"a.ts"})]' in t)
+    check('transcript: a tool result is a [tool_result …] block',
+          '\n\n[tool_result c1]\nexport function SettingsModal(){return null}\n\n' in t)
+    st = {}
+    long_one = [convo[0], convo[1], {'role': 'tool', 'tool_call_id': 'c1', 'content': 'L' * 6000},
+                {'role': 'assistant', 'content': 'done'}, {'role': 'user', 'content': '继续'}]
+    t2 = mg_render_transcript(long_one, '', stats=st)
+    check('a stale tool result is squeezed to 2 KB with a marker',
+          '6000-byte result, middle omitted' in t2 and nbytes(t2) < 3200 and st.get('truncated'),
+          nbytes(t2))
+    d = mg_render_delta([{'role': 'tool', 'tool_call_id': 'c1', 'content': 'r1'},
+                         {'role': 'tool', 'tool_call_id': 'c2', 'content': 'r2'}])
+    check('delta: only new tool results, blank line between blocks',
+          d == '[tool_result c1]\nr1\n\n[tool_result c2]\nr2', repr(d))
+    check('delta: a new user message is sent bare',
+          mg_render_delta([{'role': 'user', 'content': '接着做'}]) == '接着做')
+    st = {}
+    d = mg_render_delta([{'role': 'user', 'content': 'u%d ' % i + 'z' * 1996} for i in range(5)]
+                        + [{'role': 'user', 'content': '问题'}], max_bytes=6000, stats=st)
+    check('when text alone overflows, the oldest blocks are dropped and marked',
+          d.startswith('[3 earlier message(s) omitted]\n') and d.endswith('问题')
+          and st.get('truncated'), repr(d[:60]))
+
+    # ---- 会话哈希（sessions.mjs）：客户端回显的 assistant 消息必须对得上 ----
+    scope = mg_session_scope('local', 'balance', 'SYS')
+    hashes = mg_chain_hashes(scope, convo)
+    check('chain hashes = scope + one per message', len(hashes) == 5 and hashes[0] == scope)
+    check('assistant echo is keyed by call ids and names',
+          mg_canon_message(convo[1]) == 'assistant|看一下|c1:read')
+    reply = mg_reply_message('看一下', [{'id': 'c1', 'name': 'read'}])
+    saved_sessions = dict(MG_SESSIONS.map)
+    saved_store = _STORE_ON['v']
+    MG_SESSIONS.map.clear()
+    _STORE_ON['v'] = False
+    try:
+        MG_SESSIONS.set(mg_extend_hash(hashes[2], reply), {'threadId': 'T1', 'toolNames': ['read']})
+        nxt = convo[:2] + [reply, convo[2]]
+        h2 = mg_chain_hashes(scope, nxt)
+        c = mg_find_continuation(MG_SESSIONS, h2, nxt)
+        check('next request resumes the same thread with only the new tool result',
+              c is not None and c['entry']['threadId'] == 'T1' and c['delta'] == [convo[2]])
+        check('a matched entry is taken, not reused twice',
+              mg_find_continuation(MG_SESSIONS, h2, nxt) is None)
+    finally:
+        MG_SESSIONS.map.clear()
+        MG_SESSIONS.map.update(saved_sessions)
+        _STORE_ON['v'] = saved_store
+
+    # ---- _chat_magpie 端到端：不打网络，把 ask_quick 换成按脚本回答的假模型 ----
+    e2e_raw = [
+        {'type': 'function', 'function': {'name': 'read', 'description': 'Read a file', 'parameters': {
+            'type': 'object', 'properties': {'filePath': {'type': 'string'}}, 'required': ['filePath']}}},
+        {'type': 'function', 'function': {'name': 'grep', 'description': 'Search', 'parameters': {
+            'type': 'object', 'properties': {'q': {'type': 'string'}}}}},
+    ]
+    e2e_tools = mg_normalize_tools(e2e_raw)
+    custom_full = ' '.join([MG_CALLING_CONTEXT_TOOLS, MG_TOOLS_STILL_APPLY, MG_PLAIN_TEXT_NOTE])
+    saved = {k: getattr(_qp, k) for k in ('ask_quick', 'ask_serial', 'record_usage', 'log',
+                                          '_direct_backend')}
+    script, sent = [], []
+
+    def fake_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
+                 agent_mode='', custom='', system=None, salvage=None):
+        sent.append({'text': prompt, 'custom': custom, 'sid': session_id})
+        step = script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    class FakeHandler(Handler):
+        def __init__(self):
+            self.out = []
+            self._t0 = time.time()
+
+        def _json(self, status, obj):
+            self.out.append((status, obj))
+
+    def call(name, args):
+        return MG_OPEN_TAG + json.dumps({'name': name, 'arguments': args}) + MG_CLOSE_TAG
+
+    def block_of(message, i, text):
+        return '[tool_result %s]\n%s' % (message['tool_calls'][i]['id'], text)
+
+    def echo(m):
+        return {'role': 'assistant', 'content': m['content'], 'tool_calls': m.get('tool_calls')}
+
+    def result(m, i, text):
+        return {'role': 'tool', 'tool_call_id': m['tool_calls'][i]['id'], 'content': text}
+
+    def turn(messages):
+        sent.clear()
+        h = FakeHandler()
+        h._chat_magpie({'model': 'quick-client', 'messages': messages, 'tools': e2e_raw},
+                       '/v1/chat/completions', messages, e2e_tools, 'auto')
+        _st, obj = h.out[-1]
+        return obj['choices'][0]['message'], obj['choices'][0]['finish_reason'], list(sent)
+
+    reminder = mg_build_tool_preamble(e2e_tools, 'auto', reminder=True)
+    sysm = {'role': 'system', 'content': 'SYS PROMPT'}
+    u1 = {'role': 'user', 'content': '把弹窗的布局优化一下'}
+    saved_sessions = dict(MG_SESSIONS.map)
+    saved_store = _STORE_ON['v']
+    MG_SESSIONS.map.clear()
+    _STORE_ON['v'] = False
+    try:
+        def passthrough(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        _qp.ask_quick = fake_ask
+        _qp.ask_serial = passthrough
+        _qp.record_usage = lambda *a, **k: None
+        _qp.log = lambda *a, **k: None
+        _qp._direct_backend = lambda: False
+        script[:] = ['先看文件' + call('read', {'filePath': 'a.ts'})]
+        m1, f1, s1 = turn([sysm, u1])
+        check('turn 1: new thread sends the full spec + bare question',
+              s1[0]['text'].startswith('[Client tool calling]\n')
+              and s1[0]['text'].endswith('\n\n' + u1['content'])
+              and 'conversation so far' not in s1[0]['text'], repr(s1[0]['text'][-60:]))
+        # 客户端 system 文本由 build_user_message 里的 setInstructions 追加（前面已单测），
+        # 这里传给 ask_quick 的 custom 只是上游的 customPrompt 三段原文。
+        check('turn 1: the calling-context custom prompt is verbatim',
+              s1[0]['custom'] == custom_full, repr((s1[0]['custom'] or '')[-120:]))
+        check('turn 1: the block becomes a tool call and leaves the visible text',
+              f1 == 'tool_calls' and [x['function']['name'] for x in m1['tool_calls']] == ['read']
+              and json.loads(m1['tool_calls'][0]['function']['arguments']) == {'filePath': 'a.ts'}
+              and m1['content'] == '先看文件')
+        t1 = s1[0]['sid']
+        a1, r1 = echo(m1), result(m1, 0, 'r1')
+        script[:] = ['看完了。' + call('read', {'filePath': 'b.ts'})]
+        m2, f2, s2 = turn([sysm, u1, a1, r1])
+        check('turn 2: same thread, only a reminder + the new tool result',
+              s2[0]['sid'] == t1 and s2[0]['text'] == reminder + '\n\n' + block_of(m1, 0, 'r1'),
+              repr(s2[0]['text'][:160]))
+        # 连着几个提醒轮之后必须重锚（上游默认 6 轮）
+        hist = [sysm, u1, a1, r1, echo(m2), result(m2, 0, 'r2')]
+        last = m2
+        reanchored = False
+        for n in range(3, 9):
+            script[:] = ['第 %d 次\n' % n + call('read', {'filePath': 'p%d.ts' % n})]
+            m, _f, s = turn(hist)
+            body = block_of(last, 0, 'r%d' % (n - 1))
+            head = s[0]['text'][:-len('\n\n' + body)] if s[0]['text'].endswith('\n\n' + body) else ''
+            if head.startswith('[Client tool calling]\n') and 'reminder' not in head:
+                check('turn %d: the full spec re-anchors after the reminder turns' % n,
+                      s[0]['sid'] == t1)
+                reanchored = True
+            else:
+                check('turn %d: reminder + one tool result' % n,
+                      s[0]['sid'] == t1 and head == reminder, repr(s[0]['text'][:120]))
+            hist += [echo(m), result(m, 0, 'r%d' % n)]
+            last = m
+        check('a full re-anchor happened within 6 turns', reanchored)
+        # 客户端改写了更旧的工具结果：严格哈希断了，按最后一条回复锚定，thread 不变
+        fz = list(hist)
+        fz[3] = dict(r1, content='（客户端压缩过的旧结果）')
+        script[:] = ['第九次\n' + call('read', {'filePath': 'i.ts'})]
+        m9, _f9, s9 = turn(fz)
+        check('a rewritten old tool result still resumes by the reply anchor',
+              s9[0]['sid'] == t1 and s9[0]['text'].endswith('\n\n' + block_of(last, 0, 'r8')))
+        # 另一条对话：缓存的 thread 在服务端没了 -> 换新 thread 整段重发一次
+        u2 = {'role': 'user', 'content': '另一条对话'}
+        script[:] = ['ok' + call('grep', {'q': 'z'})]
+        mx, _fx, _sx = turn([sysm, u2])
+        hx = [sysm, u2, echo(mx), result(mx, 0, 'r')]
+        script[:] = [RuntimeError('WebSocket closed by peer'), '重发成功']
+        _m, _f, sr = turn(hx)
+        check('a dead reused thread retries once on a fresh thread with the full transcript',
+              len(sr) == 2 and sr[1]['sid'] != sr[0]['sid']
+              and sr[1]['text'].startswith('[Client tool calling]\n')
+              and 'conversation so far' in sr[1]['text'], repr(sr[-1]['text'][:100]))
+        # 真实客户端会把中继发出的 note 也累加进 assistant 回显，严格/模糊哈希都断。
+        # 这时由 magpie 的 session-keyed fallback 认出同一条对话，thread 不变。
+        u3 = {'role': 'user', 'content': '第三条对话'}
+        script[:] = ['查' + call('read', {'filePath': 'z.ts'})]
+        mz, _fz, sz = turn([sysm, u3])
+        polluted = {'role': 'assistant', 'content': '查\n\n> ' + MG_TRUNCATED_NOTE,
+                    'tool_calls': mz.get('tool_calls')}
+        hz = [sysm, u3, polluted, result(mz, 0, 'z')]
+        script[:] = ['查到了']
+        _m, _f, sp = turn(hz)
+        check('a polluted assistant echo still resumes via the session-keyed fallback',
+              len(sp) == 1 and sp[0]['sid'] == sz[0]['sid']
+              and sp[0]['text'].startswith('[Client tool calling — reminder]'),
+              repr(sp[0]['text'][:120]))
+    finally:
+        for k, v in saved.items():
+            setattr(_qp, k, v)
+        MG_SESSIONS.map.clear()
+        MG_SESSIONS.map.update(saved_sessions)
+        _STORE_ON['v'] = saved_store
 
     check('encode/decode roundtrip',
           decode_output(encode_input({'type': 'text_delta', 'payload': {'delta': 'hi'}}).encode('utf-8'))

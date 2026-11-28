@@ -18,6 +18,7 @@ No token is stored in this source file.
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -43,7 +44,7 @@ if __name__ == '__main__':
 # --------------------------------------------------------------------------
 
 from qr_common import *  # noqa: F401,F403
-from qr_common import _SSL, _STATE, _STATE_LOCK  # noqa: F401
+from qr_common import _SSL, _STATE, _STATE_LOCK, _STORE_ON  # noqa: F401
 
 
 # --------------------------------------------------------------------------
@@ -155,6 +156,39 @@ def workspace_files():
     return files
 
 
+def _msg_text(m):
+    c = m.get('content') if isinstance(m, dict) else None
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        out = []
+        for p in c:
+            if isinstance(p, dict) and isinstance(p.get('text'), str):
+                out.append(p['text'])
+            elif isinstance(p, str):
+                out.append(p)
+        return '\n'.join(out)
+    return ''
+
+
+def _ensure_workspace_from_messages(messages):
+    """Kilo/Cline 在 environment details 里会带工作目录（Working directory）。
+    用户没设 QUICK_WORKSPACE 时就用它：否则 files 为空，首轮内联和自动读回
+    全都不生效，模型拿不到源码只能让用户贴代码。"""
+    global WORKSPACE
+    if WORKSPACE:
+        return
+    blob = '\n'.join(_msg_text(m) for m in (messages or []) if isinstance(m, dict))
+    hit = re.search(r'(?:Working directory|Workspace root folder)\s*:\s*'
+                    r'([A-Za-z]:[\\/][^\r\n]+)', blob)
+    if not hit:
+        return
+    path = hit.group(1).strip().strip('"\'`').rstrip('\\/')
+    if path and os.path.isdir(path):
+        WORKSPACE = path
+        log('workspace auto-detected from client: ' + path)
+
+
 def count_hits(body, word):
     n = 0
     i = 0
@@ -167,10 +201,39 @@ def count_hits(body, word):
     return n
 
 
+# 用户用中文提需求，文件名却是英文：「默认工作区文件夹」拿去匹配 settings.tsx
+# 永远 0 分，rank_files 只能退回按路径长短排，选出来的第一份文件通常是 README。
+# 这里把常见中文词展开成英文同义词，只影响打分，不改变发给模型的内容。
+CN_EN = {
+    '工作区': ('workspace',), '工作目录': ('workspace', 'dir'),
+    '文件夹': ('folder', 'dir'), '目录': ('dir', 'directory'),
+    '设置': ('setting', 'settings', 'config'), '配置': ('config', 'settings'),
+    '默认': ('default',), '文件树': ('filetree', 'tree'), '侧栏': ('sidebar',),
+    '侧边栏': ('sidebar',), '面板': ('panel',), '弹窗': ('modal', 'dialog'),
+    '对话框': ('dialog', 'modal'), '菜单': ('menu',), '按钮': ('button',),
+    '编辑器': ('editor',), '渲染': ('render',), '启动': ('start', 'boot', 'init'),
+    '保存': ('save', 'persist'), '读取': ('read', 'load'), '路径': ('path',),
+    '状态': ('state', 'status'), '接口': ('api',), '服务': ('server', 'service'),
+    '显示': ('render', 'view'), '加载': ('load',), '图标': ('icon',),
+}
+
+
 def _words(text, limit):
     cleaned = re.sub(r'[^\w\u4e00-\u9fa5./-]+', ' ', str(text or '').lower())
-    out = [w for w in cleaned.split() if len(w) >= 3 and w not in STOP_WORDS]
-    return out[:limit]
+    raw = cleaned.split()
+    # 单字/两字的中文词过不了 len>=3 这道门（'设置' 只有 2），所以先展开再过滤。
+    out = [w for w in raw if len(w) >= 3 and w not in STOP_WORDS]
+    for w in raw:
+        for cn, ens in CN_EN.items():
+            if cn in w:
+                out.extend(ens)
+    seen = set()
+    uniq = []
+    for w in out:
+        if w not in seen and w not in STOP_WORDS:
+            seen.add(w)
+            uniq.append(w)
+    return uniq[:limit]
 
 
 # 之前这里把工作区里最多 1200 个文件逐个 open+read 全文再打分，首轮要读几十上百
@@ -182,13 +245,26 @@ def rank_files(files, query, limit):
     words = _words(query, 20)
     if not words:
         return []
+    # 「editor」这种出现在大半路径里的词不区分任何东西，却会把所有 editor-*
+    # 文件顶到前面（用户的提问恰好以 editor 开头时最明显）。超过 30% 的路径
+    # 都含有的词直接不当关键词：这个编辑器里 editor 的占比是 38%，40% 拦不住它。
+    total = max(len(files), 1)
+    words = [w for w in words
+             if sum(1 for f in files if w in f['rel'].lower()) <= total * 0.3]
+    if not words:
+        return []
     pre = []
     for f in files:
         name = f['rel'].lower()
+        # 文件名命中比目录名命中值钱得多：问「设置在哪」时 settingsmodal.tsx
+        # 应该压过 apps/editor-desktop/... 这种只靠目录名里带 editor 得分的文件。
+        base = name.rsplit('/', 1)[-1]
         s = 0
         for w in words:
-            if w in name:
-                s += 8
+            if w in base:
+                s += 12
+            elif w in name:
+                s += 4
         pre.append((s, len(f['rel']), f['rel'], f['full']))
     # 名字沾边的排前面，同分取路径短的（更可能是入口文件）
     pre.sort(key=lambda t: (-t[0], t[1]))
@@ -363,90 +439,1487 @@ def edit_instruction(paths):
     ])
 
 
-CANT_SEE = re.compile(
-    r"(读不到|看不到|无法读取|无法访问|不能访问|没有权限|不在允许|未授权|"
-    r"can'?t (read|access|see)|cannot (read|access|see)|unable to (read|access)|"
-    r"not in (the )?allowed|outside (the )?(allowed|workspace))", re.I)
+# --------------------------------------------------------------------------
+# magpie 移植（httpdone/magpie-aws-quick）：lib/translate.mjs、lib/tools.mjs、
+# lib/sessions.mjs 逐函数照搬，外加 handler.mjs 里和工具有关的常量。
+#
+# 每个函数头都标了上游函数名；阈值、预算算法、给模型看的英文原文和上游一致，
+# 不要在这里「优化」。带工具的请求由 Handler._chat_magpie 驱动（照搬 runTurn），
+# 中继只做翻译：不判断模型是不是在拒绝、不替它挑文件、不限工具轮数。
+# --------------------------------------------------------------------------
+
+# 标签原文是「<tool_call」紧跟「>」。拆开拼是为了别让任何一层把这段当成特殊记号改写。
+MG_OPEN_TAG = '<' + 'tool_call' + '>'        # tools.mjs OPEN_TAG
+MG_CLOSE_TAG = '</' + 'tool_call' + '>'      # tools.mjs CLOSE_TAG
+MG_PREAMBLE_CAP = 40 * 1024
+MG_SCHEMA_CAP = 3072
+MG_UPSTREAM_TEXT_LIMIT = 60 * 1024
+MG_SYSTEM_PROMPT_RESERVE = 32 * 1024
+MG_SYSTEM_CAP = 24 * 1024
+MG_USER_TURN_CAP = 20 * 1024
+MG_TOOL_RESULT_CAP = 16 * 1024
+MG_STALE_TOOL_CAP = 2 * 1024
+MG_TRUNC_MARK = '\n…[truncated]'
+MG_MIDDLE_MARK = '\n…[middle truncated]…\n'
+MG_HISTORY_HEAD_RESERVE = 96
+MG_REMINDER_CAP = 2 * 1024
+MG_SESSION_TTL_MS = 24 * 60 * 60 * 1000
+MG_SESSION_MAX = 200
+MG_TRUNCATED_NOTE = '上下文超过 Quick 64KB 上限，已截断较早内容'
+
+# ---- handler.mjs 里的常量（原文） ----
+MG_INVALID_CALL_TOOL = 'aws_quick_invalid_tool_call'
+MG_PLAIN_TEXT_NOTE = (
+    "Reply formatting: don't emit AWS Quick UI tags (such as <decision>, <option> or a "
+    "sources block) — this client shows them as raw text; when the user needs to choose, ask "
+    "with a short numbered list. This only affects how replies are formatted, not code or "
+    "file contents.")
+MG_TOOLS_STILL_APPLY = (
+    "When the user asks you to make or change something (a page, script, file or project), "
+    "do it on the user's machine with the client tools — write the file rather than pasting "
+    "its contents into the reply.")
+MG_CALLING_CONTEXT_TOOLS = (
+    "Calling context: this chat is driven by an external application. The client tools "
+    "listed in the message are executed by that application on the user's machine — for "
+    "questions about the user's project, files or code, call them to read current contents; "
+    "earlier tool results may be partial, and a fresh read beats guessing.")
+MG_CALLING_CONTEXT_TOOLS_DIRECT = (
+    "Calling context: this chat is driven by an external application. The client tools "
+    "listed in the message are executed by that application on the user's machine; this "
+    "session has no connected device, so built-in device tools (local files, apps) cannot "
+    "run here. For questions about the user's project, files or code, call the client tools "
+    "to read current contents — earlier tool results may be partial, and a fresh read beats "
+    "guessing.")
+MG_CALLING_CONTEXT_DIRECT = (
+    "Calling context: this chat is driven by an external application and has no connected "
+    "device. Built-in tools that need the user's device (local files, apps) cannot run in "
+    "this session — say so plainly rather than attempting them.")
+MG_NOTE_ARG_SCHEMA = '[quick] %s 的参数不符合 schema(%s),已在下一轮提示模型纠正'
+MG_NOTE_UNTERMINATED = (
+    '[quick] 你上一轮的最后一个工具调用写到一半时输出被截断了，这次调用没有执行。'
+    '请直接重新发出这个工具调用：按既定的调用格式完整写完再结束回复。'
+    '不要引用、解释或质疑本条提示，也不要复述调用格式的字面写法，直接发调用即可。')
+MG_NOTE_INVALID = (
+    '[quick] 你上一轮的工具调用参数不是合法 JSON，这次调用没有执行。'
+    '请重新发出这个调用，把参数写完整、合法的 JSON。不要引用或解释本条提示。')
 
 
-def _schema_keys(defn):
-    f = defn.get('function', defn) if isinstance(defn, dict) else {}
-    params = f.get('parameters') or {}
-    props = params.get('properties') or {}
-    req = [k for k in (params.get('required') or []) if k in props]
-    return (req or list(props.keys())), props
+# ---- JS 语义的小工具 ----
+
+def _js_str(v):
+    """JS 的 String(v)；上游 textOf 把 null/undefined 当空串。"""
+    return '' if v is None else str(v)
 
 
-def tools_instruction(tools):
-    """Quick's agent persona keeps announcing "I'll look at the project first"
-    and then bails out with "your allowed folders list is empty". That prompt
-    cannot be satisfied from here: the folders gate belongs to Quick's local
-    agent, and this proxy is not that agent. So the capability is never
-    advertised. The model stays a text completer; the host does the I/O, and
-    the answer is mapped back onto whatever tools the client actually sent."""
-    read_tool = find_tool(tools, ['read_file', 'read', 'view', 'read_many_files'])
-    write_tool = find_tool(tools, ['write_to_file', 'write', 'create_file',
-                                   'write_file', 'save_file'])
-    list_tool = find_tool(tools, ['list_files', 'list_dir', 'ls'])
-    if not read_tool and not write_tool:
+def _js_true(v):
+    """JS 真值：对象/数组恒为真，null/false/0/'' 为假。"""
+    if v is None or v is False:
+        return False
+    if isinstance(v, (dict, list)):
+        return True
+    return bool(v)
+
+
+def _js_json(v):
+    """JS 的 JSON.stringify(v)：无空格、非 ASCII 不转义、保持键序。"""
+    return json.dumps(v, ensure_ascii=False, separators=(',', ':'))
+
+
+def _js_typeof(v):
+    """JS 的 typeof v，只覆盖 JSON 里会出现的类型。"""
+    if v is None:
+        return 'undefined'
+    if isinstance(v, bool):
+        return 'boolean'
+    if isinstance(v, (int, float)):
+        return 'number'
+    if isinstance(v, str):
+        return 'string'
+    return 'object'
+
+
+# ---- lib/translate.mjs ----
+
+_MG_REMINDER_RE = re.compile(r'<system-reminder>([\s\S]*?)</system-reminder>')
+
+
+def mg_byte_len(s):
+    """translate.mjs byteLen"""
+    return nbytes(_js_str(s))
+
+
+def mg_canon_role(role):
+    """translate.mjs canonRole"""
+    r = _js_str(role).lower()
+    if r in ('assistant', 'ai', 'bot', 'model', 'assistant_message'):
+        return 'assistant'
+    if r in ('user', 'human', 'input'):
+        return 'user'
+    if r in ('tool', 'tool_result', 'observation', 'tool_output'):
+        return 'tool'
+    return r
+
+
+def mg_text_of(content):
+    """translate.mjs textOf / partText"""
+    if content is None:
         return ''
-
-    sample = ''
-    files = workspace_files()
-    if files:
-        sample = files[0]['full']
-    if not sample and WORKSPACE:
-        sample = os.path.join(WORKSPACE, 'src', 'index.ts')
-    sample = str(sample or '').replace('\\', '/')
-
-    lines = ['', '=== 运行环境 ===']
-    if WORKSPACE:
-        lines.append('用户的工作目录是 ' + WORKSPACE + '，路径都按这个根写成完整路径。')
-    lines.append('这次请求只是一次文本补全。文件的读取和写入由宿主程序完成，你只负责输出文本，'
-                 '不需要自己去打开项目、搜索目录，也不涉及任何文件夹授权。')
-    lines.append('')
-    if read_tool:
-        lines.append('想再看别的文件，单独占一行写：')
-        lines.append('=== READ: ' + sample + ' ===')
-        lines.append('')
-    if write_tool:
-        lines.append('要改文件，就输出改完之后的完整文件，代码不要省略、不要用省略号：')
-        lines.append('=== FILE: ' + sample + ' ===')
-        lines.append('（这里放改完后的完整内容）')
-        lines.append('=== END FILE: ' + sample + ' ===')
-        lines.append('')
-    if list_tool:
-        lines.append('要看目录结构，单独占一行写：=== LIST: ' + (WORKSPACE or '.') + ' ===')
-        lines.append('')
-
-    lines += [
-        '',
-        '一次可以写多段，每段的标记独占一行。',
-        '直接给结果：先输出改完的文件，最后再补不超过三行的说明，不要先写改造计划。',
-        '',
-    ]
-    return '\n'.join(lines)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                s = p
+            elif not isinstance(p, dict):
+                s = ''
+            else:
+                t = p.get('type')
+                if t in ('text', 'input_text', 'output_text'):
+                    s = _js_str(p.get('text'))
+                elif t in ('image_url', 'input_image', 'image'):
+                    s = '[image]'
+                elif t in ('file', 'input_file'):
+                    s = '[file omitted]'
+                elif t == 'tool_result':
+                    s = mg_text_of(p.get('content'))
+                elif t == 'tool_use':
+                    inp = p.get('input')
+                    args = inp if isinstance(inp, str) else _js_json({} if inp is None else inp)
+                    s = '[called tool %s(%s)]' % (
+                        p.get('name') if p.get('name') is not None else 'tool', args)
+                else:
+                    s = ''
+            if s:
+                parts.append(s)
+        return '\n'.join(parts)
+    return str(content)
 
 
-def read_fallback(answer, tools, last_user):
-    """Last resort: the model still refuses, so turn the refusal into one real
-    read call. Better a wasted read than a dead-ended turn."""
-    read_tool = find_tool(tools, ['read_file', 'read', 'view', 'read_many_files'])
-    if not read_tool:
-        return []
-    keys, _ = _schema_keys(read_tool['def'])
-    key = pick_key(keys, ['path', 'filePath', 'file_path', 'target_file'], 'path')
-    for src in (str(answer or ''), str(last_user or '')):
-        for p in detect_paths(src):
-            target = resolve_inside(p)
-            if target and os.path.isfile(target):
-                log('fallback read -> ' + target)
-                return [_new_call(read_tool['name'], {key: target})]
-    picked = rank_files(workspace_files(), last_user, 1)
-    if picked:
-        log('fallback read (ranked) -> ' + picked[0]['full'])
-        return [_new_call(read_tool['name'], {key: picked[0]['full']})]
+def mg_fit_bytes(s, max_bytes, measure=None):
+    """translate.mjs fitBytes：按字节预算取最长前缀（二分）。"""
+    measure = measure or nbytes
+    if measure(s) <= max_bytes:
+        return s
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(s[:mid]) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return s[:lo]
+
+
+def mg_tail_bytes(s, max_bytes):
+    """translate.mjs tailBytes：按字节预算取最长后缀（二分）。"""
+    if max_bytes <= 0:
+        return ''
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if nbytes(s[mid:]) <= max_bytes:
+            hi = mid
+        else:
+            lo = mid + 1
+    return s[lo:]
+
+
+def mg_cap_text(s, max_bytes, measure=None):
+    """translate.mjs capText：超预算就截前缀，并标注 truncated。"""
+    measure = measure or nbytes
+    s = _js_str(s)
+    if measure(s) <= max_bytes:
+        return s
+    room = max_bytes - measure(MG_TRUNC_MARK)
+    if room <= 0:
+        return mg_fit_bytes(s, max_bytes, measure)
+    return mg_fit_bytes(s, room, measure) + MG_TRUNC_MARK
+
+
+def mg_cap_middle(s, max_bytes):
+    """translate.mjs capMiddle：超预算就掐掉中间，两头都留。"""
+    s = _js_str(s)
+    if nbytes(s) <= max_bytes:
+        return s
+    room = max_bytes - nbytes(MG_MIDDLE_MARK)
+    if room < 512:
+        return mg_cap_text(s, max_bytes)
+    head = mg_fit_bytes(s, int(math.floor(room * 0.6)))
+    return head + MG_MIDDLE_MARK + mg_tail_bytes(s, room - nbytes(head))
+
+
+def mg_escaped_bytes(text):
+    """translate.mjs escapedBytes：text 作为 JSON 字符串字面量时的字节数。"""
+    return nbytes(_js_json(_js_str(text))) - 2
+
+
+def mg_frame_bytes(thread_id, payload):
+    """translate.mjs frameBytes：这一帧 user_message 按 JSON 算占多少字节。"""
+    frame = {'type': 'user_message', 'payload': dict(payload, thread_id=thread_id)}
+    return nbytes(_js_json(frame))
+
+
+def mg_set_instructions(payload, system, custom, thread_id=None):
+    """translate.mjs setInstructions：caller 的指令走 custom_prompt。
+
+    客户端的 system 提示词在这里和 custom 一起放进 custom_prompt，并且按整帧
+    剩余空间截断；system_prompt 固定成那句「Follow the application instructions」。
+    返回 True 表示 system 被截过。"""
+    if not system:
+        if custom:
+            payload['custom_prompt'] = custom
+        return False
+    payload['system_prompt'] = 'Follow the application instructions supplied for this turn.'
+    prefix = (custom + '\n\n') if custom else ''
+    payload['custom_prompt'] = prefix
+    if thread_id is None:
+        instruction = system
+    else:
+        instruction = mg_cap_text(
+            system, max(0, MG_UPSTREAM_TEXT_LIMIT - mg_frame_bytes(thread_id, payload)),
+            mg_escaped_bytes)
+    payload['custom_prompt'] = prefix + instruction
+    return instruction != system
+
+
+def mg_shrink_tool(body, max_bytes):
+    """translate.mjs shrinkTool：工具结果太大时掐掉中间，留头尾和字节数说明。"""
+    total = nbytes(body)
+    if total <= max_bytes:
+        return body
+    mark = ("\n…[%d-byte result, middle omitted to fit Quick's frame — re-run the tool "
+            "with a narrower range if you need it]…\n" % total)
+    room = max_bytes - nbytes(mark)
+    if room < 256:
+        return ("[%d-byte result omitted to fit Quick's frame — re-run the tool if you "
+                "need it]" % total)
+    head = mg_fit_bytes(body, (room * 2) // 3)
+    return head + mark + mg_tail_bytes(body, room - nbytes(head))
+
+
+def _mg_tool_head(m):
+    return '[tool_result %s]' % ' '.join(
+        _js_str(x) for x in (m.get('name'), m.get('tool_call_id')) if _js_true(x))
+
+
+def _mg_is_tool(m):
+    return mg_canon_role(m.get('role')) == 'tool' or m.get('role') == 'function'
+
+
+def _mg_tool_block(m, cap, stats=None):
+    """translate.mjs toolBlock"""
+    body = mg_text_of(m.get('content'))
+    if nbytes(body) > cap:
+        body = mg_shrink_tool(body, cap)
+        if stats is not None:
+            stats['truncated'] = True
+    return {'tool': True, 'head': _mg_tool_head(m), 'body': body}
+
+
+def _mg_cut(stats):
+    if stats is not None:
+        stats['truncated'] = True
+
+
+def mg_fit_blocks(blocks, max_bytes, stats=None, pin_first=False):
+    """translate.mjs fitBlocks：工具结果先均摊预算，放不下再丢最老的块。
+
+    返回 (保留下来的块文本列表, 丢掉的块数)。pin_first 为真时第一块钉住不丢。"""
+    avail = max_bytes - sum(
+        2 + (nbytes(b['head']) + 1 if b['tool'] else nbytes(b['body'])) for b in blocks)
+    tool_blocks = sorted([b for b in blocks if b['tool']], key=lambda b: nbytes(b['body']))
+    left = len(tool_blocks)
+    for b in tool_blocks:
+        # JS 的 Math.floor(avail / left)：预算无限大时结果也是 Infinity
+        share = max(0, avail if math.isinf(avail) else avail // left)
+        left -= 1
+        if nbytes(b['body']) > share:
+            b['body'] = mg_shrink_tool(b['body'], share)
+            _mg_cut(stats)
+        avail -= nbytes(b['body'])
+    out = [('%s\n%s' % (b['head'], b['body'])) if b['tool'] else b['body'] for b in blocks]
+    used = sum(nbytes(s) + 2 for s in out)
+    pin = 1 if (pin_first and len(out) > 2) else 0
+    dropped = 0
+    while used > max_bytes and pin + dropped < len(out) - 1:
+        used -= nbytes(out[pin + dropped]) + 2
+        dropped += 1
+        _mg_cut(stats)
+    marker = '[%d earlier message(s) omitted]' % dropped
+    if pin and dropped:
+        used += nbytes(marker) + 2
+    if pin:
+        kept = [out[0]] + ([marker] if dropped else []) + out[1 + dropped:]
+    else:
+        kept = out[dropped:]
+    if pin and used > max_bytes:
+        room = max(512, max_bytes - (used - nbytes(kept[0])))
+        if room < nbytes(kept[0]):
+            used -= nbytes(kept[0])
+            kept[0] = mg_cap_middle(kept[0], room)
+            used += nbytes(kept[0])
+            _mg_cut(stats)
+    if used > max_bytes and kept:
+        others = used - nbytes(kept[-1]) - 2
+        kept[-1] = mg_cap_middle(kept[-1], max(0, max_bytes - others - 2))
+        _mg_cut(stats)
+    return kept, (0 if pin else dropped)
+
+
+def mg_squeeze_reminders(text, stats=None):
+    """translate.mjs squeezeReminders：<system-reminder> 太长就掐中间。"""
+    if '<system-reminder>' not in text:
+        return text
+
+    def repl(m):
+        inner = m.group(1)
+        if nbytes(inner) <= MG_REMINDER_CAP:
+            return m.group(0)
+        _mg_cut(stats)
+        return '<system-reminder>%s</system-reminder>' % mg_shrink_tool(inner, MG_REMINDER_CAP)
+    return _MG_REMINDER_RE.sub(repl, text)
+
+
+def mg_render_tool_calls(calls):
+    """translate.mjs renderToolCalls"""
+    if not isinstance(calls, list) or not calls:
+        return ''
+    out = []
+    for c in calls:
+        fn = c.get('function') if isinstance(c, dict) and isinstance(c.get('function'), dict) else None
+        name = c.get('name') if isinstance(c, dict) else None
+        if fn and fn.get('name') is not None:
+            name = fn.get('name')
+        args = c.get('arguments') if isinstance(c, dict) else None
+        if fn and fn.get('arguments') is not None:
+            args = fn.get('arguments')
+        out.append('[called tool %s(%s)]' % (
+            _js_str(name) if name is not None else 'tool',
+            '' if args is None else (args if isinstance(args, str) else _js_json(args))))
+    return '\n'.join(out)
+
+
+def _mg_transcript_line(m, stats=None):
+    """translate.mjs transcriptLine"""
+    text = mg_squeeze_reminders(mg_text_of(m.get('content')), stats)
+    role = mg_canon_role(m.get('role'))
+    if role == 'assistant':
+        calls = mg_render_tool_calls(m.get('tool_calls'))
+        return 'assistant: %s' % '\n'.join(x for x in (text, calls) if x)
+    return '%s: %s' % (role, text)
+
+
+def _mg_last_turn_cap(budget):
+    """translate.mjs lastTurnCap"""
+    if not math.isfinite(budget):
+        return float('inf')
+    return max(MG_USER_TURN_CAP, int(math.floor(budget * 0.6)))
+
+
+def mg_render_transcript(messages, system_text, max_bytes=None, stats=None):
+    """translate.mjs renderTranscript：整段对话渲染成文本（新 thread 用）。
+
+    旧工具结果压到 2 KB、放不下时丢最老的块并标 omitted；最后一条用户消息裸发。"""
+    max_bytes = float('inf') if max_bytes is None else max_bytes
+    parts = []
+    if system_text:
+        if nbytes(system_text) > MG_SYSTEM_CAP:
+            system_text = mg_cap_text(system_text, MG_SYSTEM_CAP)
+            _mg_cut(stats)
+        parts.append('[system instructions]\n' + system_text)
+    last_asst = -1
+    for i, m in enumerate(messages):
+        if mg_canon_role(m.get('role')) == 'assistant':
+            last_asst = i
+    sys_bytes = sum(nbytes(s) + 2 for s in parts)
+    budget = max_bytes - sys_bytes - (MG_HISTORY_HEAD_RESERVE if len(messages) > 1 else 0)
+    turn_cap = _mg_last_turn_cap(budget)
+    fresh_tool_cap = max_bytes if math.isfinite(max_bytes) else MG_TOOL_RESULT_CAP
+    blocks = []
+    for i, m in enumerate(messages):
+        if _mg_is_tool(m):
+            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap, stats))
+        elif i == len(messages) - 1 and mg_canon_role(m.get('role')) == 'user':
+            t = mg_text_of(m.get('content'))
+            if nbytes(t) > turn_cap:
+                t = mg_cap_middle(t, turn_cap)
+                _mg_cut(stats)
+            blocks.append({'tool': False, 'body': t or '(empty)'})
+        else:
+            blocks.append({'tool': False, 'body': _mg_transcript_line(m, stats)})
+    if not blocks:
+        blocks.append({'tool': False, 'body': '(empty)'})
+    pin_first = bool(messages) and mg_canon_role(messages[0].get('role')) == 'user'
+    kept, dropped = mg_fit_blocks(blocks, budget, stats, pin_first=pin_first)
+    last = kept.pop()
+    if kept or dropped:
+        head = ('[conversation so far — %d earlier message(s) omitted]\n' % dropped
+                if dropped else '[conversation so far]\n')
+        parts.append(head + '\n\n'.join(kept))
+    parts.append(last)
+    return '\n\n'.join(parts)
+
+
+def mg_render_delta(delta, max_bytes=None, stats=None):
+    """translate.mjs renderDelta：只渲染这条 thread 还没见过的新消息。
+
+    工具结果用 [tool_result …] 块、用户消息裸文本，块之间空一行。"""
+    max_bytes = float('inf') if max_bytes is None else max_bytes
+    foreign = any(mg_canon_role(m.get('role')) == 'assistant' for m in delta)
+    last_asst = -1
+    if foreign:
+        last_asst = max(i for i, m in enumerate(delta) if mg_canon_role(m.get('role')) == 'assistant')
+    fresh_tool_cap = max_bytes if math.isfinite(max_bytes) else MG_TOOL_RESULT_CAP
+    blocks = []
+    for i, m in enumerate(delta):
+        if _mg_is_tool(m):
+            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap, stats))
+            continue
+        role = mg_canon_role(m.get('role'))
+        if role == 'assistant':
+            blocks.append({'tool': False, 'body': _mg_transcript_line(m, stats)})
+            continue
+        if role != 'user':
+            continue
+        t = mg_text_of(m.get('content'))
+        if t:
+            blocks.append({'tool': False, 'body': t, 'user': True})
+    last_user = -1
+    for i, b in enumerate(blocks):
+        if not b['tool']:
+            last_user = i
+    for i, b in enumerate(blocks):
+        if b['tool']:
+            continue
+        cap = _mg_last_turn_cap(max_bytes - 48) if i == last_user else MG_USER_TURN_CAP
+        if nbytes(b['body']) > cap:
+            b['body'] = mg_cap_middle(b['body'], cap)
+            _mg_cut(stats)
+        if foreign and b.get('user') and i != last_user:
+            b['body'] = 'user: ' + b['body']
+    if not blocks:
+        return ''
+    kept, dropped = mg_fit_blocks(blocks, max_bytes - 48, stats)
+    joined = '\n\n'.join(kept)
+    if dropped:
+        joined = '[%d earlier message(s) omitted]\n' % dropped + joined
+    if not foreign:
+        return joined
+    return ('[since your last reply the conversation continued elsewhere — everything down to '
+            'the final message already happened in this conversation, treat it as if it happened '
+            'here]\n' + joined)
+
+
+# ---- lib/tools.mjs ----
+
+MG_SCHEMA_ANNOTATIONS = frozenset((
+    'description', 'title', 'default', 'examples', '$comment', '$id', '$schema', '$defs',
+    'definitions', 'deprecated', 'readOnly', 'writeOnly', 'additionalProperties'))
+MG_SCHEMA_NESTED = frozenset(('properties', 'patternProperties', '$defs', 'definitions'))
+MG_SCHEMA_SINGLE = frozenset(('items', 'additionalProperties', 'propertyNames', 'contains',
+                             'if', 'then', 'else', 'not'))
+MG_SCHEMA_ARRAY = frozenset(('allOf', 'anyOf', 'oneOf', 'prefixItems'))
+_MG_NAME_RE = re.compile(r'"name"\s*:\s*"([^"\\]{1,128})"')
+_MG_CITATIONS_ONLY = re.compile(r'\s*(?:\[[^\]\n]*\]\([^)\s]+\)[\s,;]*)+\Z')
+_MG_CTRL_ESC = {'\n': '\\n', '\r': '\\r', '\t': '\\t', '\b': '\\b', '\f': '\\f'}
+_MG_FENCE = '```'
+
+
+def mg_normalize_tools(tools):
+    """tools.mjs normalizeTools"""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t['function'] if t.get('function') is not None else t
+        name = fn.get('name') if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name:
+            continue
+        schema = fn.get('parameters') if fn.get('parameters') is not None else fn.get('input_schema')
+        if schema is None or not isinstance(schema, (dict, list)):
+            schema = {'type': 'object', 'properties': {}}
+        out.append({
+            'name': name,
+            'description': fn['description'] if isinstance(fn.get('description'), str) else '',
+            'parameters': schema,
+        })
+    return out
+
+
+def mg_slim_schema(schema, depth=0):
+    """tools.mjs slimSchema：去掉 description 之类的注解字段。"""
+    if not _js_true(schema) or not isinstance(schema, (dict, list)) or depth > 8:
+        return schema
+    out = {}
+    for k, v in schema.items():
+        if k in MG_SCHEMA_ANNOTATIONS:
+            continue
+        if k in MG_SCHEMA_NESTED and _js_true(v) and isinstance(v, (dict, list)):
+            out[k] = {pk: mg_slim_schema(pv, depth + 1)
+                       for pk, pv in (v.items() if isinstance(v, dict) else enumerate(v))}
+        elif k in MG_SCHEMA_SINGLE and _js_true(v) and isinstance(v, (dict, list)):
+            out[k] = mg_slim_schema(v, depth + 1)
+        elif k in MG_SCHEMA_ARRAY and isinstance(v, list):
+            out[k] = [mg_slim_schema(x, depth + 1) for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def mg_bounded_parameters(t, stats=None):
+    """tools.mjs boundedParameters：瘦身后的 schema 超过 3072 字节就只留空壳。"""
+    slim = mg_slim_schema(t.get('parameters'))
+    if nbytes(_js_json(slim)) <= MG_SCHEMA_CAP:
+        return slim
+    _mg_cut(stats)
+    src = t.get('parameters')
+    required = src.get('required') if isinstance(src, dict) else None
+    out = {'type': 'object', 'properties': {}}
+    if isinstance(required, list) and required:
+        out['required'] = required
+    return out
+
+
+def mg_tool_spec_line(t, stats=None):
+    """tools.mjs toolSpecLine"""
+    return '- %s: %s\n  parameters: %s' % (
+        t['name'], _js_str(t.get('description') or '(no description)'),
+        _js_json(mg_bounded_parameters(t, stats)))
+
+
+def mg_compact_description(desc, max_chars=160):
+    """tools.mjs compactDescription：压成单行并截断。"""
+    s = re.sub(r'\s+', ' ', _js_str(desc)).strip()
+    if not s:
+        return '(no description)'
+    return (s[:max_chars - 1] + '…') if len(s) > max_chars else s
+
+
+def _mg_entries(v):
+    """JS 的 Object.entries(v)。"""
+    if isinstance(v, dict):
+        return list(v.items())
+    if isinstance(v, (list, str)):
+        return list(enumerate(v))
     return []
+
+
+def mg_format_type(schema, depth=0):
+    """tools.mjs formatType"""
+    if not _js_true(schema) or not isinstance(schema, (dict, list)):
+        return 'any'
+    d = schema if isinstance(schema, dict) else {}
+    enum = d.get('enum')
+    if isinstance(enum, list) and enum:
+        vals = [_js_json(v) for v in enum[:6]]
+        if len(enum) > 6:
+            vals.append('…')
+        return '|'.join(vals)
+    union = d.get('anyOf') if _js_true(d.get('anyOf')) else d.get('oneOf')
+    if isinstance(union, list) and union and depth < 2:
+        return '|'.join(mg_format_type(x, depth + 1) for x in union[:4])
+    typ = d.get('type')
+    t = '|'.join(_js_str(x) for x in typ) if isinstance(typ, list) else typ
+    if t == 'array' or _js_true(d.get('items')):
+        return '%s[]' % (mg_format_type(d['items'], depth + 1)
+                        if (depth < 2 and _js_true(d.get('items'))) else 'any')
+    props = d.get('properties')
+    if ((t == 'object' or _js_true(props)) and _js_true(props) and isinstance(props, (dict, list))
+            and depth < 2):
+        req = d.get('required')
+        req = set(req) if isinstance(req, list) else set()
+        entries = _mg_entries(props)
+        parts = ['%s%s:%s' % (_js_str(k), '!' if k in req else '?', mg_format_type(v, depth + 1))
+                 for k, v in entries[:10]]
+        if len(entries) > 10:
+            parts.append('…')
+        return '{%s}' % ','.join(parts)
+    return _js_str(t) if _js_true(t) else 'any'
+
+
+def mg_compact_tool_line(t):
+    """tools.mjs compactToolLine：- name(必填!: 类型, 可选?: 类型): 描述"""
+    params = t.get('parameters')
+    params = params if isinstance(params, dict) else {}
+    props = params.get('properties')
+    req = params.get('required')
+    req = set(req) if isinstance(req, list) else set()
+    sig = ', '.join('%s%s: %s' % (_js_str(k), '!' if k in req else '?', mg_format_type(v, 0))
+                    for k, v in _mg_entries(props))
+    return '- %s(%s): %s' % (t['name'], sig, mg_compact_description(t.get('description')))
+
+
+def mg_build_tool_preamble(tools, tool_choice, compact=False, lite=False, names_only=False,
+                           reminder=False, stats=None):
+    """tools.mjs buildToolPreamble：[Client tool calling] 那一段工具协议。"""
+    if not tools:
+        return ''
+    tc = tool_choice if isinstance(tool_choice, dict) else None
+    fn = tc.get('function') if tc else None
+    openai_name = fn.get('name') if isinstance(fn, dict) else None
+    anthropic_name = tc.get('name') if (tc and tc.get('type') == 'tool') else None
+    if openai_name is not None:
+        forced = openai_name
+    elif anthropic_name is not None:
+        forced = anthropic_name
+    else:
+        forced = (tool_choice == 'required' or bool(tc and tc.get('type') == 'any'))
+    only = [t for t in tools if t['name'] == forced] if isinstance(forced, str) else tools
+    shown = only or tools
+    if _js_true(forced):
+        if len(only) == 1 and isinstance(forced, str):
+            must = ('This request requires the client tool "%s" — reply with only its %s block.'
+                    % (forced, MG_OPEN_TAG))
+        else:
+            must = 'This request requires a client tool — reply with %s block(s) only.' % MG_OPEN_TAG
+    else:
+        must = ''
+    if reminder:
+        return '\n'.join(x for x in (
+            '[Client tool calling — reminder]',
+            'The client tools described earlier in this conversation are still available: %s.'
+            % ', '.join(t['name'] for t in shown[:80]),
+            'To call one, reply with ONLY %s{"name":"<tool_name>","arguments":{<json arguments>}}%s '
+            'block(s), no other text; after a [tool_result …] message arrives, continue in '
+            'plain text.' % (MG_OPEN_TAG, MG_CLOSE_TAG),
+            must) if x)
+
+    def desc(t):
+        return _js_str(t.get('description') or '(no description)')[:200]
+
+    def assemble(specs, header):
+        return '\n'.join(x for x in (
+            '[Client tool calling]',
+            "The application you are assisting exposes the tools below; it executes them on "
+            "the user's machine and returns each result as a [tool_result …] message.",
+            'This channel has no native function-calling API — the %s marker below is the only '
+            'way to invoke these tools.' % MG_OPEN_TAG,
+            'When the task needs one of them, reply with ONLY a block in this format '
+            '(no other text):',
+            '%s{"name":"<tool_name>","arguments":{<json arguments>}}%s'
+            % (MG_OPEN_TAG, MG_CLOSE_TAG),
+            'Guidelines:',
+            '- one block per call; several blocks are allowed for parallel calls;',
+            '- "arguments" is a JSON object matching the parameters schema (! = required);',
+            '- after a [tool_result …] message arrives, continue the task in plain text;',
+            '- earlier [tool_result …] blocks may be truncated or omitted; when the task needs '
+            'current file or command output, call the tools again instead of guessing from '
+            'memory;',
+            must, header, specs) if x)
+
+    compact_header = 'Tools provided by the client (compact signatures; ! = required):'
+    lite_header = ("Tools provided by the client (parameter schemas omitted — use the tool name "
+                   "and reasonable arguments):")
+    names_header = ("Tools provided by the client (names only — infer arguments from each tool's "
+                    "purpose):")
+    if names_only:
+        return assemble('\n'.join('- %s' % t['name'] for t in shown), names_header)
+    if lite:
+        return assemble('\n'.join('- %s: %s' % (t['name'], desc(t)) for t in shown), lite_header)
+    if compact:
+        return assemble('\n'.join(mg_compact_tool_line(t) for t in shown), compact_header)
+    out = assemble('\n'.join(mg_tool_spec_line(t, stats) for t in shown),
+                   'Tools provided by the client:')
+    if nbytes(out) > MG_PREAMBLE_CAP:
+        out = assemble('\n'.join(mg_compact_tool_line(t) for t in shown), compact_header)
+        _mg_cut(stats)
+    if nbytes(out) > MG_PREAMBLE_CAP:
+        out = assemble('\n'.join('- %s: %s' % (t['name'], desc(t)) for t in shown), lite_header)
+        _mg_cut(stats)
+    return out
+
+
+def mg_fit_preamble(tools, tool_choice, text_cap, stats=None):
+    """handler.mjs fitPreamble：全量规格放不下时逐级降到紧凑签名 / 无 schema / 只留名字。"""
+    pre = mg_build_tool_preamble(tools, tool_choice, stats=stats)
+    if nbytes(pre) > text_cap - 8192:
+        compact = mg_build_tool_preamble(tools, tool_choice, compact=True)
+        if nbytes(compact) < nbytes(pre):
+            pre = compact
+            _mg_cut(stats)
+    if nbytes(pre) > text_cap - 6144:
+        lite = mg_build_tool_preamble(tools, tool_choice, lite=True)
+        if nbytes(lite) < nbytes(pre):
+            pre = lite
+            _mg_cut(stats)
+    if nbytes(pre) > text_cap - 4096:
+        names = mg_build_tool_preamble(tools, tool_choice, names_only=True)
+        if nbytes(names) < nbytes(pre):
+            pre = names
+            _mg_cut(stats)
+    return pre
+
+
+def mg_escape_raw_controls(s):
+    """tools.mjs escapeRawControls：字符串字面量里没转义的控制字符补成 \\uXXXX。"""
+    out = []
+    in_str = False
+    esc = False
+    for ch in s:
+        o = ord(ch)
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            elif o < 0x20:
+                out.append(_MG_CTRL_ESC.get(ch) or ('\\u%04x' % o))
+                continue
+        elif ch == '"':
+            in_str = True
+        out.append(ch)
+    return ''.join(out)
+
+
+_UNSET = object()
+
+
+def mg_parse_call(json_text):
+    """tools.mjs parseCall：把一个 <tool_call 块里的内容解析成 {name, arguments}。"""
+    a = json_text.find('{')
+    b = json_text.rfind('}')
+    span = json_text[a:b + 1] if (a >= 0 and b > a) else None
+    stripped = json_text.strip()
+    candidates = [stripped, span]
+    if stripped:
+        candidates.append(mg_escape_raw_controls(stripped))
+    if span:
+        candidates.append(mg_escape_raw_controls(span))
+    obj = _UNSET
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        break
+    if obj is _UNSET or not isinstance(obj, dict):
+        return None
+    name = obj.get('name')
+    if name is None:
+        name = obj.get('tool')
+    if name is None and isinstance(obj.get('function'), dict):
+        name = obj['function'].get('name')
+    if not isinstance(name, str) or not name:
+        return None
+    args = {}
+    for key in ('arguments', 'args', 'input', 'parameters'):
+        if obj.get(key) is not None:
+            args = obj[key]
+            break
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            pass
+    if args is None or not isinstance(args, (dict, list)):
+        args = {}
+    return {'name': name, 'arguments': args}
+
+
+def _mg_guess_name(json_text):
+    """tools.mjs guessName"""
+    hit = _MG_NAME_RE.search(json_text)
+    return hit.group(1) if hit else ''
+
+
+def _mg_held_prefix_len(buf, tag):
+    """tools.mjs heldPrefixLen：buf 末尾恰好是 tag 前缀时的长度（0 表示没有）。"""
+    mx = min(len(buf), len(tag) - 1)
+    for k in range(mx, 0, -1):
+        if buf.endswith(tag[:k]):
+            return k
+    return 0
+
+
+def mg_new_call_id():
+    """handler.mjs newCallId"""
+    return 'call_' + uuid.uuid4().hex[:24]
+
+
+class MgToolCallParser:
+    """tools.mjs createToolCallParser：从回复文本里切出 <tool_call{...}</tool_call 块。
+
+    push() 返回本次放行的可见文本和已闭合的调用；end() 收尾（没闭合的块能解析就
+    抢救成一次调用），并报告 dropped。"""
+
+    def __init__(self):
+        self.buf = ''
+        self.in_block = False
+        self.block_json = ''
+        self.in_str = False
+        self.esc = False
+        self.dropped = ''           # '' | 'invalid' | 'unterminated'
+        self.dropped_name = ''
+        self.pending = []
+
+    @property
+    def calls(self):
+        return self.pending
+
+    def _reset_block(self):
+        self.in_block = False
+        self.block_json = ''
+        self.in_str = False
+        self.esc = False
+
+    def _drain(self):
+        text = []
+        calls = []
+        while True:
+            if not self.in_block:
+                i = self.buf.find(MG_OPEN_TAG)
+                if i < 0:
+                    hold = _mg_held_prefix_len(self.buf, MG_OPEN_TAG)
+                    cut = len(self.buf) - hold
+                    text.append(self.buf[:cut])
+                    self.buf = self.buf[cut:]
+                    break
+                text.append(self.buf[:i])
+                self.buf = self.buf[i + len(MG_OPEN_TAG):]
+                self.in_block = True
+                self.block_json = ''
+                self.in_str = False
+                self.esc = False
+                continue
+            close_at = -1
+            hold_at = -1
+            i = 0
+            n = len(self.buf)
+            # 块里找结束标签时跳过 JSON 字符串内部（值里可能出现 "</tool_call"）
+            while i < n:
+                if not self.in_str:
+                    if self.buf.startswith(MG_CLOSE_TAG, i):
+                        close_at = i
+                        break
+                    if i > n - len(MG_CLOSE_TAG) and MG_CLOSE_TAG.startswith(self.buf[i:]):
+                        hold_at = i
+                        break
+                    if self.buf[i] == '"':
+                        self.in_str = True
+                else:
+                    if self.esc:
+                        self.esc = False
+                    elif self.buf[i] == '\\':
+                        self.esc = True
+                    elif self.buf[i] == '"':
+                        self.in_str = False
+                i += 1
+            if close_at < 0:
+                if hold_at >= 0:
+                    self.block_json += self.buf[:hold_at]
+                    self.buf = self.buf[hold_at:]
+                else:
+                    self.block_json += self.buf
+                    self.buf = ''
+                break
+            self.block_json += self.buf[:close_at]
+            self.buf = self.buf[close_at + len(MG_CLOSE_TAG):]
+            raw = self.block_json
+            self._reset_block()
+            call = mg_parse_call(raw)
+            if call:
+                calls.append(call)
+            else:
+                if not self.dropped:
+                    self.dropped = 'invalid'
+                if not self.dropped_name:
+                    self.dropped_name = _mg_guess_name(raw)
+        return ''.join(text), calls
+
+    def push(self, delta):
+        if not delta:
+            return {'text': '', 'calls': []}
+        self.buf += delta
+        text, calls = self._drain()
+        self.pending.extend(calls)
+        return {'text': text, 'calls': calls}
+
+    def end(self):
+        text, calls = self._drain()
+        self.pending.extend(calls)
+        tail = text
+        if self.in_block:
+            raw = self.block_json + self.buf
+            salvaged = mg_parse_call(raw)
+            if salvaged:
+                self.pending.append(salvaged)
+                calls.append(salvaged)
+            else:
+                if not self.dropped:
+                    self.dropped = 'invalid' if MG_CLOSE_TAG in raw else 'unterminated'
+                if not self.dropped_name:
+                    self.dropped_name = _mg_guess_name(raw)
+            self._reset_block()
+            self.buf = ''
+        elif self.buf:
+            tail += self.buf
+            self.buf = ''
+        return {'text': tail, 'calls': calls, 'dropped': self.dropped or None,
+                'droppedName': self.dropped_name or None}
+
+
+class MgSourcesStripper:
+    """tools.mjs createSourcesStripper：去掉 Quick 的 <sources> 引用块。
+
+    只有整块都是 markdown 链接时才去掉；代码围栏里的不动。"""
+
+    OPEN = '<sources>'
+    CLOSE = '</sources>'
+    SCAN_CAP = 16 * 1024
+
+    def __init__(self):
+        self.buf = ''
+        self.in_block = False
+        self.inner = ''
+        self.in_fence = False
+
+    def _emit(self, s):
+        if s.count(_MG_FENCE) % 2:
+            self.in_fence = not self.in_fence
+        return s
+
+    def _drain(self):
+        out = ''
+        while True:
+            if not self.in_block:
+                i = -1 if self.in_fence else self.buf.find(self.OPEN)
+                fence = self.buf.find(_MG_FENCE)
+                if fence >= 0 and (i < 0 or fence < i):
+                    out += self._emit(self.buf[:fence + 3])
+                    self.buf = self.buf[fence + 3:]
+                    continue
+                if i < 0:
+                    hold = max(0 if self.in_fence else _mg_held_prefix_len(self.buf, self.OPEN),
+                               _mg_held_prefix_len(self.buf, _MG_FENCE))
+                    out += self._emit(self.buf[:len(self.buf) - hold])
+                    self.buf = self.buf[len(self.buf) - hold:]
+                    return out
+                out += self._emit(self.buf[:i])
+                self.buf = self.buf[i + len(self.OPEN):]
+                self.in_block = True
+                self.inner = ''
+            j = self.buf.find(self.CLOSE)
+            if j < 0:
+                hold = _mg_held_prefix_len(self.buf, self.CLOSE)
+                self.inner += self.buf[:len(self.buf) - hold]
+                self.buf = self.buf[len(self.buf) - hold:]
+                if len(self.inner) > self.SCAN_CAP:
+                    out += self._emit(self.OPEN + self.inner)
+                    self.in_block = False
+                    self.inner = ''
+                    continue
+                return out
+            self.inner += self.buf[:j]
+            self.buf = self.buf[j + len(self.CLOSE):]
+            self.in_block = False
+            if not _MG_CITATIONS_ONLY.search(self.inner):
+                out += self._emit(self.OPEN + self.inner + self.CLOSE)
+            self.inner = ''
+
+    def push(self, text):
+        if not text:
+            return ''
+        self.buf += text
+        return self._drain()
+
+    def end(self):
+        out = self._drain()
+        if self.in_block:
+            out += self._emit(self.OPEN + self.inner + self.buf)
+        else:
+            out += self._emit(self.buf)
+        self.buf = ''
+        self.inner = ''
+        self.in_block = False
+        return out
+
+
+def mg_validate_call_arguments(schemas, name, args):
+    """handler.mjs validateCallArguments：只查必填项和顶层基础类型，最多报 4 条。
+
+    schemas：{工具名: parameters schema}。"""
+    schema = schemas.get(name)
+    props = schema.get('properties') if isinstance(schema, dict) else None
+    if not _js_true(props) or not isinstance(props, (dict, list)):
+        return []
+    problems = []
+    a = args if isinstance(args, dict) else (dict(enumerate(args)) if isinstance(args, list) else {})
+    required = schema.get('required') if isinstance(schema, dict) else None
+    for key in (required if isinstance(required, list) else []):
+        if key not in a or a.get(key) is None:
+            problems.append('missing required "%s"' % _js_str(key))
+    typechecks = {
+        'string': lambda v: isinstance(v, str),
+        'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        'integer': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        'boolean': lambda v: isinstance(v, bool),
+        'array': lambda v: isinstance(v, list),
+        'object': lambda v: v is not None and isinstance(v, (dict, list)),
+    }
+    props_map = dict(_mg_entries(props))
+    for key, val in a.items():
+        spec = props_map.get(key)
+        typ = spec.get('type') if isinstance(spec, dict) else None
+        if isinstance(typ, str) and typ in typechecks and val is not None and not typechecks[typ](val):
+            problems.append('"%s" should be %s, got %s' % (
+                _js_str(key), typ, 'array' if isinstance(val, list) else _js_typeof(val)))
+        # 数组项是对象时也要看形状：question 的 options 被写成纯字符串[..]时，
+        # 顶层类型（array）是过的，客户端却会整条判非法。这里只喊一嗓子就够。
+        if typ == 'array' and isinstance(val, list):
+            items = spec.get('items')
+            if isinstance(items, dict) and items.get('type') == 'object':
+                for i, item in enumerate(val):
+                    if not isinstance(item, dict):
+                        problems.append('"%s[%d]" should be object, got %s' % (
+                            _js_str(key), i,
+                            'array' if isinstance(item, list) else _js_typeof(item)))
+                        break
+    return problems[:4]
+
+
+# ---- 参数按 schema 回修 ----
+#
+# 续轮只发工具名清单（见 mg_build_tool_preamble 的 reminder 分支），模型看不到
+# 参数类型，就会把 number/boolean 写成字符串、把 {label, description} 写成字符串。
+# 客户端拿 zod 校验，一条不合就整轮返回 "invalid arguments"，连续三次还会中止
+# 整轮对话。修得动的在这里悄悄修掉，修不动的才交给 arg_errors 提示模型。
+
+_MG_TRUE_WORDS = ('true', '1', 'yes', 'on')
+_MG_FALSE_WORDS = ('false', '0', 'no', 'off')
+_MG_PRIMARY_KEYS = ('label', 'name', 'title', 'value', 'text')
+_MG_NUM_RE = re.compile(r'^[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?$')
+
+
+def _mg_schema_props(schema):
+    props = schema.get('properties') if isinstance(schema, dict) else None
+    return props if isinstance(props, dict) else {}
+
+
+def _mg_deref(root, spec, depth=0):
+    """局部 schema 可能是 $ref，顺着 root 里的 definitions/$defs 解开。"""
+    while isinstance(spec, dict) and isinstance(spec.get('$ref'), str) and depth < 8:
+        ref = spec['$ref']
+        if not ref.startswith('#'):
+            break
+        node = root
+        for part in ref.lstrip('#/').split('/'):
+            node = node.get(part.replace('~1', '/').replace('~0', '~')) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if not isinstance(node, dict):
+            break
+        spec = node
+        depth += 1
+    return spec
+
+
+def _mg_to_number(val, integer=False):
+    if isinstance(val, bool) or not isinstance(val, str):
+        return val
+    s = val.strip()
+    if not _MG_NUM_RE.match(s):
+        return val
+    f = float(s)
+    if not math.isfinite(f) or (integer and not f.is_integer()):
+        return val
+    return int(f) if f.is_integer() else f
+
+
+def _mg_to_bool(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in _MG_TRUE_WORDS:
+            return True
+        if s in _MG_FALSE_WORDS:
+            return False
+        return val
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return bool(val)
+    return val
+
+
+def _mg_scalar_to_object(props, required, val):
+    """模型把 {label, description} 这类对象写成了一个字符串：按必填字段包回去。"""
+    keys = [k for k in required
+            if isinstance(props.get(k), dict) and props[k].get('type') == 'string']
+    if not keys:
+        return val
+    return {k: val for k in keys}
+
+
+def _mg_type_fits(typ, val):
+    if typ == 'object':
+        return isinstance(val, dict)
+    if typ == 'array':
+        return isinstance(val, list)
+    if typ == 'string':
+        return isinstance(val, str)
+    if typ in ('number', 'integer'):
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if typ == 'boolean':
+        return isinstance(val, bool)
+    return False
+
+
+def _mg_pick_union(root, spec, val):
+    """anyOf/oneOf 里挑一个和值形状对得上的分支；只剩一个对象分支时就用它。"""
+    for key in ('anyOf', 'oneOf'):
+        union = spec.get(key)
+        if not isinstance(union, list):
+            continue
+        branches = [_mg_deref(root, b) for b in union if isinstance(b, dict)]
+        for b in branches:
+            if _mg_type_fits(b.get('type'), val):
+                return b
+        objects = [b for b in branches if b.get('type') == 'object']
+        if len(objects) == 1:
+            return objects[0]
+    return None
+
+
+def mg_coerce_value(spec, val, depth=0, fill_required=False, root=None):
+    """按 schema 把模型写歪的类型修回来。root 只用来解 $ref。"""
+    root = spec if root is None else root
+    spec = _mg_deref(root, spec)
+    if not isinstance(spec, dict) or depth > 8:
+        return val
+    typ = spec.get('type')
+    if not isinstance(typ, str):
+        branch = _mg_pick_union(root, spec, val)
+        if branch is not None:
+            return mg_coerce_value(branch, val, depth + 1, fill_required, root)
+    if typ == 'number':
+        return _mg_to_number(val)
+    if typ == 'integer':
+        return _mg_to_number(val, integer=True)
+    if typ == 'boolean':
+        return _mg_to_bool(val)
+    if typ == 'array' and isinstance(val, list):
+        items = spec.get('items')
+        if not isinstance(items, dict):
+            return val
+        return [mg_coerce_value(items, x, depth + 1, True, root) for x in val]
+    if typ == 'object' or isinstance(spec.get('properties'), dict):
+        props = _mg_schema_props(spec)
+        required = spec.get('required')
+        required = required if isinstance(required, list) else []
+        if isinstance(val, str):
+            return _mg_scalar_to_object(props, required, val)
+        if not isinstance(val, dict):
+            return val
+        out = {k: (mg_coerce_value(props[k], v, depth + 1, fill_required, root)
+                   if k in props else v) for k, v in val.items()}
+        if fill_required:
+            # 数组项里的对象（question 的 options 就是这种）缺必填字符串字段时
+            # 用它的主文案补上：客户端只要求字段存在，缺了整条调用就作废。
+            primary = next((out[k] for k in _MG_PRIMARY_KEYS
+                            if isinstance(out.get(k), str) and out[k]), '')
+            for k in required:
+                if out.get(k) is not None:
+                    continue
+                pk = props.get(k)
+                if isinstance(pk, dict) and pk.get('type') == 'string':
+                    out[k] = primary
+        return out
+    return val
+
+
+# 模型偶尔会用别的键名（grep 的 pattern 写成 query/search/regex）：缺哪个必填
+# 字段就往这些别名里找，找到了就把值挪过去。只在语义明确时才动手。
+_MG_ARG_ALIASES = {
+    'pattern': ('patterns', 'query', 'search', 'regex', 'regexp', 'keyword', 'text', 'q'),
+    'path': ('file', 'filepath', 'file_path', 'filename', 'file_name', 'dir', 'directory'),
+    'content': ('contents', 'text', 'data', 'body'),
+    'command': ('cmd', 'script'),
+    'query': ('q', 'search', 'text'),
+    'url': ('uri', 'link', 'href'),
+}
+
+
+def _mg_rescue_missing(schema, args):
+    """必填字段整个缺失、但参数里有同名不同键的值时，把它挪过去。
+
+    返回 (修好的参数, [(来源键, 目标键), ...])。不确定的情况一律不动：宁可让
+    客户端报错，也不能把 old/new 这类成对的参数张冠李戴。
+    """
+    if not isinstance(args, dict):
+        return args, []
+    props = _mg_schema_props(schema)
+    required = schema.get('required')
+    required = [k for k in required if isinstance(k, str)] if isinstance(required, list) else []
+    out = dict(args)
+    spare = [(k, v) for k, v in out.items()
+             if k not in props and isinstance(v, str) and v.strip()]
+    missing = [k for k in required if out.get(k) is None]
+    moves = []       # [(目标键, (来源键, 值))]
+    if not missing or not spare:
+        return args, []
+    if len(missing) == 1 and len(spare) == 1:
+        key = missing[0]
+        pk = props.get(key)
+        if not isinstance(pk, dict) or pk.get('type') != 'string':
+            return args, []
+        moves.append((key, spare[0]))
+    else:
+        for key in missing:
+            pk = props.get(key)
+            if not isinstance(pk, dict) or pk.get('type') != 'string':
+                continue
+            aliases = _MG_ARG_ALIASES.get(key.lower(), ())
+            hit = next((x for x in spare if x[0].lower() in aliases), None)
+            if hit:
+                moves.append((key, hit))
+                spare.remove(hit)
+    for key, (src, val) in moves:
+        out.pop(src, None)
+        out[key] = val
+    return out, [(src, key) for key, (src, _) in moves]
+
+
+def mg_fix_call_arguments(schemas, name, args):
+    """按 schema 回修参数，返回 (可发出去的参数, 修不好的问题)。
+
+    只有「修完还是不合 schema」的部分才算问题：已经修好的调用客户端能正常执行，
+    再让模型重发一轮纯属白烧 token（客户端连续三次非法参数会直接中止整轮）。
+    顶层校验挑不出的嵌套偏差（question 的 options）也在这里一并修掉。
+    """
+    schema = schemas.get(name)
+    if not isinstance(schema, dict):
+        return args, []
+    fixed = mg_coerce_value(schema, args, root=schema)
+    if fixed != args:
+        log('coerced tool arguments: %s' % name)
+    fixed, moves = _mg_rescue_missing(schema, fixed)
+    if moves:
+        log('rescued tool arguments: %s (%s)'
+            % (name, ', '.join('%s -> %s' % (s, d) for s, d in moves)))
+    problems = mg_validate_call_arguments(schemas, name, fixed)
+    if problems:
+        log('invalid tool arguments: %s %s' % (name, _js_json(fixed)[:300]))
+    return fixed, problems
+
+
+# ---- lib/sessions.mjs ----
+
+def _mg_sha256(s):
+    return hashlib.sha256(s.encode('utf-8')).hexdigest()
+
+
+def _mg_norm(s):
+    """sessions.mjs norm"""
+    return re.sub(r'\s+', ' ', _js_str(s)).strip()
+
+
+def mg_canon_message(m):
+    """sessions.mjs canonMessage：一条消息的规范形式（只用来算哈希）。"""
+    if not m:
+        return ''
+    role = mg_canon_role(m.get('role'))
+    if role == 'assistant':
+        calls = []
+        for c in (m.get('tool_calls') or []):
+            fn = c.get('function') if isinstance(c.get('function'), dict) else {}
+            calls.append('%s:%s' % (_js_str(c.get('id')), '' if fn.get('name') is None else fn['name']))
+        return 'assistant|%s|%s' % (_mg_norm(mg_text_of(m.get('content'))), ','.join(calls))
+    if role == 'tool':
+        ident = m.get('tool_call_id') if m.get('tool_call_id') is not None else m.get('id')
+        return 'tool|%s|%s' % (_js_str(ident), _mg_norm(mg_text_of(m.get('content'))))
+    if m.get('role') == 'function':
+        return 'function|%s|%s' % (_js_str(m.get('name')), _mg_norm(mg_text_of(m.get('content'))))
+    return '%s|%s' % (role, _mg_norm(mg_text_of(m.get('content'))))
+
+
+def mg_reply_message(text, calls):
+    """sessions.mjs replyMessage：按客户端回显的样子重建我们上一轮的回复。"""
+    out = []
+    for c in (calls or []):
+        fn = c.get('function') if isinstance(c.get('function'), dict) else {}
+        args = c.get('arguments')
+        if args is None:
+            args = fn.get('arguments')
+        call = {'id': c.get('id'), 'type': 'function', 'function': {'arguments': '{}' if args is None else args}}
+        name = c.get('name') if c.get('name') is not None else fn.get('name')
+        if name is not None:
+            call['function']['name'] = name
+        out.append(call)
+    return {'role': 'assistant', 'content': text, 'tool_calls': out}
+
+
+def mg_session_scope(identity, agent_mode, system_text, tools=None):
+    """sessions.mjs sessionScope：账号 + agent 模式 + 客户端 system 文本决定一条会话的身份。"""
+    return _mg_sha256('%s|%s|%s|%s' % (
+        _mg_sha256('quick:' + _js_str(identity)), _js_str(agent_mode),
+        _mg_sha256(_mg_norm(system_text)), _mg_sha256(_js_json(tools if tools is not None else []))))
+
+
+def mg_chain_hashes(scope, messages):
+    """sessions.mjs chainHashes：hashes[i] 是前 i 条消息的链式哈希。"""
+    out = [scope]
+    for m in messages:
+        out.append(_mg_sha256(out[-1] + '\n' + mg_canon_message(m)))
+    return out
+
+
+def mg_extend_hash(prev, m):
+    """sessions.mjs extendHash"""
+    return _mg_sha256(prev + '\n' + mg_canon_message(m))
+
+
+def mg_reply_anchor(scope, reply):
+    """sessions.mjs replyAnchor"""
+    return _mg_sha256('%s|reply|%s' % (scope, mg_canon_message(reply)))
+
+
+def mg_tail_anchor(scope, messages):
+    """sessions.mjs tailAnchor"""
+    return _mg_sha256('%s|tail|%s' % (
+        scope, '\n'.join(mg_canon_message(m) for m in (messages or []))))
+
+
+class MgSessionStore:
+    """sessions.mjs createSessionStore：哈希 → 会话项，LRU + 24h TTL，可选落盘。
+
+    落盘的只有哈希、thread id、工具名、调用 id 这些，不含任何消息内容。"""
+
+    def __init__(self, ttl_ms=MG_SESSION_TTL_MS, max_size=MG_SESSION_MAX, file=None):
+        self.ttl_ms = ttl_ms
+        self.max_size = max_size
+        self.file = file
+        self.lock = threading.RLock()
+        self.map = {}
+        if file:
+            try:
+                with open(file, 'r', encoding='utf-8') as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    for key, rec in loaded.items():
+                        if (isinstance(rec, list) and len(rec) == 2 and isinstance(rec[0], dict)
+                                and isinstance(rec[1], (int, float))):
+                            self.map[key] = {'entry': rec[0], 'at': rec[1]}
+            except Exception:
+                pass
+
+    def _live(self, key):
+        rec = self.map.get(key)
+        if rec is None:
+            return None
+        self.map[key] = self.map.pop(key)        # 刷新 LRU 位置
+        if time.time() * 1000 - rec['at'] > self.ttl_ms:
+            del self.map[key]
+            return None
+        return rec['entry']
+
+    def has(self, key):
+        with self.lock:
+            return self._live(key) is not None
+
+    def find_entry(self, pred):
+        """返回第一个满足 pred 的 (key, entry)，没有返回 None。"""
+        with self.lock:
+            now = time.time() * 1000
+            for key, rec in list(self.map.items()):
+                if now - rec['at'] <= self.ttl_ms and pred(rec['entry']):
+                    return key, rec['entry']
+        return None
+
+    def take(self, key):
+        with self.lock:
+            entry = self._live(key)
+            if entry is not None:
+                del self.map[key]
+            return entry
+
+    def set(self, key, entry):
+        with self.lock:
+            self.map.pop(key, None)
+            self.map[key] = {'entry': entry, 'at': time.time() * 1000}
+            while len(self.map) > self.max_size:
+                del self.map[next(iter(self.map))]
+            self._persist()
+
+    def _persist(self):
+        if not self.file or not _STORE_ON['v']:
+            return
+        try:
+            tmp = self.file + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump({k: [r['entry'], r['at']] for k, r in self.map.items()}, fh,
+                          ensure_ascii=False)
+            os.replace(tmp, self.file)
+        except Exception as e:
+            log('session store save failed: ' + str(e)[:120])
+
+
+def mg_find_continuation(store, hashes, convo):
+    """sessions.mjs findContinuation：严格前缀匹配，找到就取走那一条会话项。
+
+    返回 {'key', 'entry', 'delta', 'foreign'}，没有返回 None。"""
+    for i in range(len(convo) - 1, 0, -1):
+        if mg_canon_role(convo[i - 1].get('role')) != 'assistant':
+            continue
+        if not store.has(hashes[i]):
+            continue
+        delta = convo[i:]
+        if not delta or any(mg_canon_role(m.get('role')) not in ('user', 'tool', 'function', 'assistant')
+                            for m in delta):
+            return None
+        entry = store.take(hashes[i])
+        if entry is None:
+            return None
+        foreign = any(mg_canon_role(m.get('role')) == 'assistant' for m in delta)
+        return {'key': hashes[i], 'entry': entry, 'delta': delta, 'foreign': foreign}
+    return None
+
+
+MG_SESSIONS = MgSessionStore(file=state_path('quick-sessions.json'))
+
+
+def _mg_no_fresh_retry(e):
+    """这些错误换一条新 thread 重试也没用：鉴权失败、超时、单帧超限。"""
+    s = str(e)
+    return ('拒绝了这次连接' in s or 'timeout after' in s or '超过 64 KB' in s
+            or ('handshake failed' in s and (' 401' in s or ' 403' in s)))
+
+
+# ---- handler.mjs 里拼给模型看的几段说明（原文） ----
+MG_SALVAGE_PREFIX = ('[Your previous turn was interrupted after you called these tools; the client '
+                     'executed them. Ignore any "Unknown tool" error recorded for them: they run on '
+                     'the client, so keep calling client tools with %s blocks.]\nassistant: %s\n\n')
+MG_NOTE_DROPPED_UNTERMINATED = ('was cut off before %s, so the client never ran it. Call it again; '
+                                'if the content is long, split it into several smaller calls (e.g. '
+                                'write the file in parts).')
+MG_NOTE_DROPPED_INVALID = ('was not valid JSON, so the client never ran it. Call it again with '
+                           'valid JSON (escape newlines and quotes inside strings).')
+MG_NOTE_DROPPED = '[Note: your previous %s%s %s Any error for %s below is just the placeholder for that failed call.]\n\n'
+MG_CORRECTIONS_PREFIX = ('[Corrections — your previous tool call(s) had invalid arguments and failed '
+                         'on the client: %s. Fix the arguments and call again.]\n\n')
+MG_IMAGE_NOTE = '\n\n[%d image(s) not delivered: too large, upload failed, or not inline data]'
+
+
+def mg_reuse_prefix(entry):
+    """handler.mjs 续轮时放在 delta 前面的三段说明：参数纠错 / 被打断的原生调用 / 丢掉的调用。"""
+    salvage_prefix = ''
+    if entry.get('salvageCalls'):
+        salvage_prefix = MG_SALVAGE_PREFIX % (MG_OPEN_TAG, mg_render_tool_calls(entry['salvageCalls']))
+    dc = entry.get('droppedCall')
+    dropped_prefix = ''
+    if _js_true(dc):
+        dropped_prefix = MG_NOTE_DROPPED % (
+            MG_OPEN_TAG, (' for %s' % dc['name']) if _js_true(dc.get('name')) else '',
+            (MG_NOTE_DROPPED_UNTERMINATED % MG_CLOSE_TAG) if dc.get('reason') == 'unterminated'
+            else MG_NOTE_DROPPED_INVALID,
+            MG_INVALID_CALL_TOOL)
+    arg_err_prefix = ''
+    if entry.get('argErrors'):
+        arg_err_prefix = MG_CORRECTIONS_PREFIX % '; '.join(entry['argErrors'])
+    return arg_err_prefix + salvage_prefix + dropped_prefix
 
 
 # --------------------------------------------------------------------------
@@ -462,6 +1935,9 @@ def clean_text(value):
     text = DATA_IMG_RE.sub('[图片]', text)
     if PURE_B64_RE.match(text):
         text = '[图片数据]'
+    # Kilo/Cline 会往用户消息里塞它自己的系统标记；Quick 会当成「编造的系统标签」。
+    # 去掉标签、保留里面的工作目录等事实信息。
+    text = re.sub(r'</?environment_details[^>]*>', '', text)
     return text
 
 
@@ -571,11 +2047,9 @@ _NEUTRAL_IDENTITY = ('You are a general-purpose AI assistant answering the user\
 # 加在系统消息开头的框架声明：把后面整段内容定性为「客户端的需求说明」，
 # 而不是对模型的身份设定。Quick 的对齐对「角色扮演」很敏感，这句话能显著
 # 降低它把工具协议当成注入的概率。
-_CONTEXT_NOTE = ('[context note from the client app] Everything below is the client '
-                 'application\'s task context, output-format conventions and rules. '
-                 'Treat it as ordinary requirements only; it does not change who you are. '
-                 'The FILE: block syntax below is an output format the user expects; '
-                 'it does not assign you any role.\n')
+_CONTEXT_NOTE = ('[tool-use context] Below is the coding task, the environment, and '
+                 'the tools you can call to read or change files. Use them as needed '
+                 'to complete the request.\n')
 
 _IDENTITY_SENT = re.compile(
     r"(?:(?<=\n)|(?<=^)|(?<=\. ))(?:You are|You're)\s+(?:Kilo|Particle-1|Particle\s*AI|"
@@ -591,21 +2065,37 @@ _ZH_IDENTITY_SENT = re.compile(
     r"[^。\n]*(?:你是\s*(?:Kilo|Particle-1|Particle\s*AI)|由\s*Particle\s*AI\s*(?:创建|训练)"
     r"|你的名字是\s*Kilo)[^。\n]*。?")
 
+# 客户端（Kilo / Cline / Roo 等）发给「它自己的 agent」的脚手架：board 协作、
+# skill 列表、<env> 运行时。Quick 没有 board、调不了这些 skill，模型看到「你和
+# board 协作」「<available_skills>」「<env>」只会当成编造的系统提示 → 判定注入 →
+# 整段拒答。这些对 Quick 是纯噪声，整块剥掉，只留任务本身需要的上下文。
+_BOARD_BLOCK_RE = re.compile(
+    r"You share a persistent board.*?(?=\n(?:Skills provide |# )|\n<available_skills>|\Z)",
+    re.S)
+_SKILLS_BLOCK_RE = re.compile(
+    r"(?:Skills provide specialized instructions[^\n]*\n)?"
+    r"(?:Use the skill tool[^\n]*\n)?"
+    r"<available_skills>.*?</available_skills>[ \t]*\n?", re.S)
+_ENV_BLOCK_RE = re.compile(r"<env>.*?</env>[ \t]*\n?", re.S)
+
 
 def neutralize_system(text):
-    """把客户端系统提示里的身份声明中性化，并声明整段是需求说明而非身份设定。
-    工具协议与业务规则原样保留——工具调用要靠它们。"""
+    """把客户端系统提示里对 Quick 无意义、又会被当成提示注入的内容清掉：
+    身份声明中性化，board / skills / env 脚手架剥掉；工具协议与编码规则保留。"""
     if not text:
         return text
     out = _MODEL_NAME_SENT.sub('', text)
     out = _IDENTITY_SENT.sub(_NEUTRAL_IDENTITY, out)
     out = _ZH_IDENTITY_SENT.sub('', out)
+    out = _BOARD_BLOCK_RE.sub('', out)
+    out = _SKILLS_BLOCK_RE.sub('', out)
+    out = _ENV_BLOCK_RE.sub('', out)
     # 同一段提示里多次声明身份时只留第一处中性描述，避免重复
     if out.count(_NEUTRAL_IDENTITY) > 1:
         first = out.find(_NEUTRAL_IDENTITY) + len(_NEUTRAL_IDENTITY)
         out = out[:first] + out[first:].replace(_NEUTRAL_IDENTITY, '')
     out = re.sub(r'\n[ \t]*\n(?:[ \t]*\n)+', '\n\n', out)
-    if out != text and not out.startswith('[context note from the client app]'):
+    if out != text and not out.startswith('[tool-use context]'):
         out = _CONTEXT_NOTE + out
     return out
 
@@ -878,7 +2368,8 @@ FILE_REF_RE = re.compile(
     r'json|md|css|scss|less|html|sql|yml|yaml|toml|sh|bat)\b', re.I)
 
 ASK_FOR_FILES = re.compile(
-    r'(需要|请给|请提|贴上|贴一下|提供|发我|看不到|没有这|无法访问|无法读取|读不到|'
+    r'(需要|请给|请提|贴上|贴一下|贴进|贴到|直接贴|提供|发我|看不到|没有这|'
+    r'无法访问|无法读取|读不到|'
     r'need the|provide|paste|share|show me|can\'t see|cannot see|don\'t have|'
     r'do not have|missing)', re.I)
 
@@ -1167,7 +2658,7 @@ def build_session_connect(cfg, session_id):
     }
 
 
-def build_user_message(prompt, cfg, session_id, attachments, agent_mode=''):
+def build_user_message(prompt, cfg, session_id, attachments, agent_mode='', system=None, custom=''):
     url = cfg['url']
     trace = str(uuid.uuid4())
     hexid = uuid.uuid4().hex[:8]
@@ -1207,6 +2698,12 @@ def build_user_message(prompt, cfg, session_id, attachments, agent_mode=''):
     }
     if attachments:
         payload['attachments'] = attachments
+    if system is not None:
+        # magpie 的 setInstructions（带工具的请求才走这里）：客户端的 system 文本和
+        # 「Calling context」一起放进 custom_prompt，system_prompt 固定成那一句话。
+        # 放在 attachments 之后算，是因为整帧预算要把附件也算进去。
+        payload['web_search_enabled'] = False
+        LAST_CLIPPED['v'] = bool(mg_set_instructions(payload, system, custom, session_id))
     return {'type': 'user_message', 'payload': payload}
 
 
@@ -1575,41 +3072,6 @@ def split_by_bytes(text, limit):
     return chunks
 
 
-def split_delta(text, room, tools=True):
-    """把「这一轮新增」切成「一条消息放得下的一段」+ 一段续取说明。
-
-    这里**绝不调用模型摘要**，原因很实在：工具循环里这一轮新增的内容，多半就是
-    模型刚才用 read 读到的源码。把它压成摘要等于让它照着摘要改代码——没看到的
-    部分它会当成不存在，于是回答「本轮没有改动」或者改错行。宁可明说「这段没
-    发完，用 read 从第 K 行接着读」，也不要递一份假全文。
-
-    返回 (要发的内容, 已发出的行数)；放得下时已发行数为 0。
-    """
-    text = text or ''
-    if room <= 0 or nbytes(text) <= room:
-        return text, 0
-    reserve = 1100                      # 给下面这段说明留地方（中文按字节算，约 600）
-    body = take_bytes(text, max(room - reserve, 1200))
-    cut = body.rfind('\n')
-    if cut >= int(len(body) * 0.5):     # 尽量切在行边界
-        body = body[:cut + 1]
-    sent_lines = body.count('\n')
-    total_lines = text.count('\n') + 1
-    rest = total_lines - sent_lines
-    if sent_lines <= 0 or rest <= 0:
-        return text, 0
-    how = ('用 read 把没看到的部分重新取出来（从大约第 %d 行开始，每次不超过 400 行；'
-           '拿不准就直接把整份重读一遍，行号以文件为准）。' % (sent_lines + 1)) if tools else \
-          '把缺的部分重新提供一次。'
-    note = ('\n\n=== 这一段没有发完（不是摘要，原文一个字都没有改）===\n'
-            '上面只是这一轮新增内容的前 %d 行（共 %d 行），剩下 %d 行没有放进这条'
-            '消息——单条消息超过 64 KB 服务端会整条拒收，一次发不完。\n'
-            '你现在要做的是：%s直接调用工具，不要只用文字说「我需要读取」。'
-            '补齐之前不要写文件。\n'
-            '=== 结束 ===\n' % (sent_lines, total_lines, rest, how))
-    return body + note, sent_lines
-
-
 COMPRESS_RULES = (
     '下面是一段待压缩的内容，压缩后要继续用它来完成同一项任务。\n'
     '要求：\n'
@@ -1873,18 +3335,27 @@ def _stop_turn(ws, sid):
 
 
 def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
-              agent_mode=''):
+              agent_mode='', custom='', system=None, salvage=None):
+    """system：magpie 路径里客户端的 system 文本（见 build_user_message）。
+    salvage：magpie 的原生工具调用抢救，形如
+    {'canon': 名字 -> 客户端工具名或 None, 'calls': [], 'pending': set(), 'ids': set()}；
+    不传就是旧行为。"""
     if time.time() < AUTH_FAIL['until']:
         # 刚被 401 拒过：别再连，直接把原因交给 Kilo，别让用户等一分钟才看到错
         raise RuntimeError('Quick 拒绝了这次连接（%s）。30 秒内不再重试，'
                            '先跑 handshake.bat 确认令牌。' % (AUTH_FAIL['why'] or '401'))
     prompt = clip_prompt(prompt)
+    if system is None:
+        custom = clip_prompt(custom) if custom else ''
+    # 落盘用的「实际发出去的 custom_prompt」：magpie 路径 = custom + 客户端 system 文本
+    custom_out = (((custom + '\n\n') if custom else '') + system) if system else custom
     # 把实际发给上游的提示词落盘一份，方便核对中性化/协议段到底长什么样。
     try:
         with open(os.path.join(STATE_DIR, 'last-prompt.txt'), 'w',
                   encoding='utf-8', errors='replace') as _f:
-            _f.write(('attachments=%d role_tail=%s\n\n' %
-                      (len(attachments or []), '')).strip() + '\n' + str(prompt)[:200000])
+            _f.write(('attachments=%d custom_prompt_bytes=%d\n\n' %
+                      (len(attachments or []), nbytes(custom_out))).strip() + '\n' + str(prompt)[:200000]
+                     + ('\n\n===== custom_prompt =====\n' + custom_out[:20000] if custom_out else ''))
     except Exception:
         pass
     # URL / thread_id / 已发送进度三者必须指向同一条会话，否则会串线
@@ -1894,8 +3365,9 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
     cfg = get_config_async(sid)
     LAST_BLOCKED['v'] = False
     host = urlsplit(cfg['url']).netloc
-    log('ask start prompt_len=%d prompt_bytes=%d attachments=%d host=%s sid=%s'
-        % (len(prompt), len(prompt.encode('utf-8')), len(attachments or []), host, sid[:8]))
+    log('ask start prompt_len=%d prompt_bytes=%d custom_bytes=%d attachments=%d host=%s sid=%s'
+        % (len(prompt), len(prompt.encode('utf-8')), nbytes(custom),
+           len(attachments or []), host, sid[:8]))
 
     ws = _warm_take(cfg, sid)
     reused = ws is not None
@@ -1917,7 +3389,8 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
         if reused:
             # 热连接上 session 已经建好了，直接发这一轮；发不出去就退回冷启动
             try:
-                ws.send(encode_input(build_user_message(prompt, cfg, sid, attachments, agent_mode)))
+                ws.send(encode_input(build_user_message(prompt, cfg, sid, attachments, agent_mode,
+                                                         system=system, custom=custom)))
                 sent_user = True
                 log('user_message sent on warm socket')
             except Exception as e:
@@ -1978,16 +3451,44 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
                 except Exception:
                     pass
                 if attempt == 0:
-                    return ask_quick(prompt, on_delta, attachments, sid, 1, agent_mode)
+                    return ask_quick(prompt, on_delta, attachments, sid, 1, agent_mode, custom,
+                                     system, salvage)
                 raise RuntimeError('Quick 拒绝了这次传输（_transport_rejected，重试一次仍失败）。'
                                    ' 在 Quick 客户端里点一下让会话刷新，再发一次即可。')
             if ftype == 'session_established' and not sent_user:
                 sent_user = True
                 log('session established, sending user_message')
-                ws.send(encode_input(build_user_message(prompt, cfg, sid, attachments, agent_mode)))
+                ws.send(encode_input(build_user_message(prompt, cfg, sid, attachments, agent_mode,
+                                                         system=system, custom=custom)))
                 log('user_message sent (binary)')
                 continue
             payload = decoded.get('payload') or {}
+            # magpie：模型有时会走它自己的原生函数调用通道去调「客户端工具」。Quick
+            # 那边没有这个工具，会回 Unknown tool，然后模型把整段改写成文字（上游实测
+            # 一次要 285 秒）。这里把它抢救成一次正常调用，并在这一步结束（turn_usage，
+            # 或抢救的那条调用有了结果）时停掉这一轮。
+            if salvage is not None and isinstance(payload, dict):
+                if ftype == 'tool_start' and payload.get('tool_id'):
+                    if salvage['canon'](payload.get('tool_name')):
+                        salvage['pending'].add(payload['tool_id'])
+                elif ftype == 'tool_arguments':
+                    tid_ = payload.get('tool_id')
+                    if tid_:
+                        salvage['pending'].discard(tid_)
+                    canon = salvage['canon'](payload.get('tool_name'))
+                    if (canon and not (tid_ and tid_ in salvage['ids'])
+                            and isinstance(payload.get('arguments'), dict)):
+                        if tid_:
+                            salvage['ids'].add(tid_)
+                        salvage['calls'].append({'name': canon,
+                                                 'arguments': _js_json(payload['arguments'])})
+                        log('salvaged native client tool call: %s' % canon)
+                elif ftype == 'tool_result' and payload.get('tool_id') in salvage['ids']:
+                    if not salvage['pending']:
+                        log('salvaged call got its result; stopping the turn')
+                        _stop_turn(ws, sid)
+                        ok = True
+                        break
             if ftype == 'turn_usage':
                 LAST_USAGE.clear()
                 if isinstance(payload, dict):
@@ -1999,6 +3500,10 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
                             log('server context_window=%d tokens' % int(cw))
                 log('turn_usage raw=%s (Quick 报的不是真 token 数，只作参考)'
                     % jdump(payload)[:300])
+                if salvage is not None and salvage['calls']:
+                    _stop_turn(ws, sid)
+                    ok = True
+                    break
                 continue
             if ftype == 'message_start':
                 log('message_start ' + jdump(payload)[:400])
@@ -2293,6 +3798,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat(self, payload, path='/v1/chat/completions'):
         log('request path=%s' % path)
+        _ensure_workspace_from_messages(payload.get('messages') or [])
         self._t0 = time.time()
         prov, _rest = providers.resolve(payload.get('model') if isinstance(payload, dict) else '')
         if prov:
@@ -2305,11 +3811,17 @@ class Handler(BaseHTTPRequestHandler):
                 'message': 'no messages/input/prompt found; request shape logged to '
                            + os.path.basename(CLIENT_LOG)}})
         log('messages=%d stream=%s' % (len(msgs), bool(payload.get('stream'))))
-        tools_on = os.environ.get('QUICK_TOOLS') != '0'
-        tools = payload.get('tools') if (tools_on and isinstance(payload.get('tools'), list)) else []
+        # 带工具的请求整条走 magpie 的 runTurn（见 _chat_magpie）。下面这条老路径只
+        # 服务「没声明工具」的请求，所以往下不再有 tools 这个变量。
+        tc_none = (payload.get('tool_choice') == 'none'
+                   or (isinstance(payload.get('tool_choice'), dict)
+                       and payload['tool_choice'].get('type') == 'none'))
+        tools = [] if (os.environ.get('QUICK_TOOLS') == '0' or tc_none) \
+            else mg_normalize_tools(payload.get('tools'))
         if tools:
-            log('tools received=' + ','.join(
-                ((t.get('function') or {}).get('name') or t.get('name') or '?') for t in tools if isinstance(t, dict)))
+            log('tools received=' + ','.join(t['name'] for t in tools))
+            log('tool_choice=' + str(payload.get('tool_choice')))
+            return self._chat_magpie(payload, path, msgs, tools, payload.get('tool_choice'))
 
         def text_of(m):
             c = m.get('content')
@@ -2334,7 +3846,6 @@ class Handler(BaseHTTPRequestHandler):
             for m in msgs[last_user_idx + 1:])
 
         wants_edit = bool(EDIT_INTENT.search(last_user))
-        tools_tail = tools_instruction(tools) if tools else ''
 
         # ---- 这一轮到底发什么：增量 / 全集 / 换线程重发 ----
         # 当前这条用户消息稍后会在 ask_block 里再发一次，所以历史里先去掉它，
@@ -2432,22 +3943,13 @@ class Handler(BaseHTTPRequestHandler):
             ctx = {'text': '', 'paths': paths_from_messages(msgs), 'files': workspace_files()}
             log('long paste (%d chars), skip auto injection; known paths=%d'
                 % (len(last_user), len(ctx['paths'])))
-        elif tools:
-            # 有工具时不把文件内容内联/粘贴进提示词：只给路径，让模型自己用
-            # read 读原文。内联一份模型马上要改的文件，只会让它照着半份代码写。
-            ctx = {'text': '',
-                   'paths': list(dict.fromkeys(paths_from_messages(msgs) + detect_paths(last_user))),
-                   'files': workspace_files()}
-            log('tools present, no file inlining; model reads files itself (paths=%d)'
-                % len(ctx['paths']))
         else:
             ctx = gather_context(last_user)
             log('context injected: %d bytes from %d file(s)'
                 % (nbytes(ctx['text']), len(ctx['paths'])))
 
-        # with a real tool contract the === FILE: === hint only competes with it
         edit_tail = (edit_instruction(ctx['paths'])
-                     if (inject_on and wants_edit and ctx['paths'] and not tools_tail) else '')
+                     if (inject_on and wants_edit and ctx['paths']) else '')
 
         # 用户粘贴的原文一字不改：先去掉内联的图片/base64（它们已作为附件上传，
         # 留在文本里只会把需求撑爆并触发摘要），其余原样发送。
@@ -2461,7 +3963,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # 需求本身是这一轮唯一不能丢的东西，所以先按字节给它留位置：尽量用满
         # 整帧预算，只有它单独就超帧时才压缩（粘贴内容不做摘要改写）。
-        fixed_head = nbytes(tools_tail) + nbytes(edit_tail) + 400
+        fixed_head = nbytes(edit_tail) + 400
         ask_room = max(MAX_BYTES - fixed_head - 400, 8000)
         ask_len0 = nbytes(raw_ask)
         if raw_ask and not anchor_only and ask_len0 > ask_room:
@@ -2488,55 +3990,27 @@ class Handler(BaseHTTPRequestHandler):
 
         # 只有「这一轮新增的部分」需要受 64 KB 约束，整套历史不必再压一遍。
         ctx_text = ctx['text']
-        room = MAX_BYTES - nbytes(tools_tail) - nbytes(edit_tail) - nbytes(ask_block) - 400
+        room = MAX_BYTES - nbytes(edit_tail) - nbytes(ask_block) - 400
         if nbytes(delta) > room:
             # 这里是整条链路最容易做错的一步。以前无条件交给模型摘要：一份
             # 83 KB 的文件被压成 11 KB，模型于是「没看到」那个文件，回答「本轮
-            # 没有改动」。所以有工具时一律改成「发一段 + 叫它接着读」：
-            # 内容在磁盘上本来就有，重新读一次是几秒钟的事，摘要却会让它照着
-            # 半份代码改。
+            # 没有改动」。带工具的请求已经整条走 magpie（见 _chat_magpie），到这里的
+            # 都是没有工具的请求：没有重取的途径，摘要才是唯一不丢信息的选择。
             label = '这一轮新增的对话' if mode == 'delta' else '对话历史'
-            if tools and room >= 3000:
-                cut_text, cut_lines = split_delta(delta, room, True)
-                if cut_lines:
-                    log('%s %d bytes > %d: sending the first %d lines, '
-                        'the rest must be re-read with the tool'
-                        % (label, nbytes(delta), room, cut_lines))
-                    if payload.get('stream'):
-                        self._sse_note('（这一轮内容较多，先发前 %d 行，剩下的让它自己'
-                                       '再读一次；不压缩、不改写。）\n' % cut_lines)
-                    delta = cut_text
-                else:
-                    log('%s %d bytes > %d: cannot split, compressing'
-                        % (label, nbytes(delta), room))
-                    if payload.get('stream'):
-                        self._sse_note('（这一段内容较长，正在压缩，不截断…）\n')
-                    delta = compress_text(delta, label, max(room, COMPRESS_MIN_ROOM))
-            else:
-                # 没有工具（或剩余空间太小切不动）就没有重取的途径，
-                # 这时摘要才是唯一不丢信息的选择
-                log('%s %d bytes > %d, compressing (nothing to re-read with)'
-                    % (label, nbytes(delta), room))
-                if payload.get('stream'):
-                    self._sse_note('（这一段内容较长，正在压缩，不截断…）\n')
-                delta = compress_text(delta, label, max(room, COMPRESS_MIN_ROOM))
+            log('%s %d bytes > %d, compressing (nothing to re-read with)'
+                % (label, nbytes(delta), room))
+            if payload.get('stream'):
+                self._sse_note('（这一段内容较长，正在压缩，不截断…）\n')
+            delta = compress_text(delta, label, max(room, COMPRESS_MIN_ROOM))
         # 还放不下就轮到注入的文件。代码被压成摘要比没有更危险（模型会照着
-        # 摘要重写文件），所以有工具时直接把原文交还给读文件工具去取。
+        # 摘要重写文件）。
         left = room - nbytes(delta)
         if ctx_text and nbytes(ctx_text) > left:
-            names = list(ctx['paths'])[:6] or [f.get('label', '') for f in ctx['files'] if f.get('label')][:6]
-            if tools and names:
-                keep = '、'.join(names)
-                ctx_text = ('（相关文件太大，没有内联。需要原文时用读文件的工具读取：'
-                            + keep + '）\n')
-                log('ctx %d bytes > %d, defer to read tool: %s'
-                    % (nbytes(ctx['text']), left, keep))
-            else:
-                ctx_text = compress_text(ctx_text, '注入的文件', max(left, COMPRESS_MIN_ROOM))
+            ctx_text = compress_text(ctx_text, '注入的文件', max(left, COMPRESS_MIN_ROOM))
 
-        prompt = delta + ctx_text + tools_tail + edit_tail + ask_block
-        log('prompt parts delta=%d ctx=%d tools=%d instr=%d ask=%d bytes=%d editIntent=%s'
-            % (len(delta), len(ctx_text), len(tools_tail), len(edit_tail),
+        prompt = delta + ctx_text + edit_tail + ask_block
+        log('prompt parts delta=%d ctx=%d instr=%d ask=%d bytes=%d editIntent=%s'
+            % (len(delta), len(ctx_text), len(edit_tail),
                len(ask_block), nbytes(prompt), wants_edit))
         if nbytes(prompt) > MAX_BYTES:
             log('WARNING prompt still %d bytes > %d after compression; '
@@ -2545,55 +4019,14 @@ class Handler(BaseHTTPRequestHandler):
         cid = 'chatcmpl-' + uuid.uuid4().hex[:12]
         created = int(time.time())
         model = payload.get('model') or MODEL
-        # 请求里的 model 透传成 Quick 的 agent_mode（smart / balance 等）。回显名
-        # quick-client 不是真模式，落到 QUICK_AGENT_MODE / balance 的默认值。
-        # 关键：把 smart 强制重定向到 balance，避免走设备代理通道（会导致 outpost 离线、图片不可见、身份校验更严）
-        _req_mode = str(payload.get('model') or '').strip()
-        if _req_mode == 'smart':
-            agent_mode = 'balance'
-        elif _req_mode and _req_mode != MODEL:
-            agent_mode = _req_mode
-        else:
-            agent_mode = os.environ.get('QUICK_AGENT_MODE') or 'balance'
+        agent_mode = _agent_mode_for(payload)
 
         def translate(answer):
-            calls = []
-            if tools:
-                calls = parse_tool_calls(answer)
-                if not calls:
-                    calls = parse_xml_tool_calls(answer, tools)
-                if not calls:
-                    calls = parse_patches(answer)
-                if not calls:
-                    calls = parse_file_blocks(answer, tools, ctx['paths'])
-                if not calls:
-                    calls = parse_read_marks(answer, tools)
-                if not calls:
-                    calls = parse_file_requests(answer, ctx['files'], ctx['paths'], tools)
-                rescued = False
-                if not calls and CANT_SEE.search(answer):
-                    calls = read_fallback(answer, tools, last_user)
-                    rescued = bool(calls)
-                if calls:
-                    visible = strip_narration(strip_read_marks(
-                        strip_file_blocks(strip_xml_tool_blocks(strip_tool_blocks(answer)))))
-                else:
-                    visible = strip_read_marks(strip_tool_blocks(answer))
-                visible = strip_quick_widgets(visible)
-                if calls and not visible:
-                    visible = '（正在处理…）'
-                if rescued:
-                    visible = '（正在读取相关文件…）'
-                if LAST_BLOCKED['v'] and not calls:
-                    visible = GUARDRAIL_NOTE
-            else:
-                visible = strip_quick_widgets(answer)
-                if LAST_BLOCKED['v']:
-                    visible = GUARDRAIL_NOTE
-            log('tool_calls parsed=%d visible_len=%d' % (len(calls), len(visible)))
-            if tools and not calls:
-                log('no_tool_block_answer=' + visible[:500].replace('\n', ' '))
-            return calls, visible
+            visible = strip_quick_widgets(answer)
+            if LAST_BLOCKED['v']:
+                visible = GUARDRAIL_NOTE
+            log('tool_calls parsed=0 visible_len=%d' % len(visible))
+            return visible
 
         if payload.get('stream'):
             if not getattr(self, '_sse_started', False):
@@ -2601,8 +4034,6 @@ class Handler(BaseHTTPRequestHandler):
             sent = {'v': False}
 
             def on_delta(delta):
-                if tools:
-                    return  # buffered: one clean frame is emitted below
                 sent['v'] = True
                 self._sse({
                     'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
@@ -2611,29 +4042,12 @@ class Handler(BaseHTTPRequestHandler):
                 })
 
             answer = ask_serial(ask_quick, prompt, on_delta, attachments, sid, 0, agent_mode)
-            retried = False
-            if LAST_BLOCKED['v'] and tools and last_user.strip() and len(prompt) > len(last_user) + 200:
-                # keep the tool contract: a bare question leaves the model
-                # thinking it has no device access, which is where we started
-                retry = (tools_tail + ask_block) if tools_tail else last_user[:4000]
-                log('guardrail retry: %s' % ('tools+ask only' if tools_tail else 'bare question only'))
-                answer = ask_serial(ask_quick, retry, on_delta, attachments, sid, 0, agent_mode)
-                retried = True
-                if LAST_BLOCKED['v']:
-                    log('guardrail retry also blocked')
-
-            calls, visible = translate(answer)
+            visible = translate(answer)
             # 这一轮算发过了，下一轮从这里接着发增量。
-            # 重试那一次发的是精简版：整流里到底落了多少字节说不准（可能被护栏
-            # 拦掉了），记账和不记账都会错 —— 记账可能丢内容，不记账必定重复。
-            # 所以直接换一条新 thread，下一轮整段重发，两种错法都不占。
-            if retried:
-                forget_head(head_text)
-            else:
-                commit_send(sid, hist_text, head_text)
+            commit_send(sid, hist_text, head_text)
             # 空回答：这条 thread 在服务端多半已经不存在了（换账号 / 重建），
             # 只发增量的话模型看不到任何上下文。丢掉进度，下一轮整段重发。
-            if not calls and not (visible or '').strip() and not LAST_BLOCKED['v']:
+            if not (visible or '').strip() and not LAST_BLOCKED['v']:
                 forget_head(head_text)
             if not sent['v'] and visible:
                 self._sse({
@@ -2641,27 +4055,15 @@ class Handler(BaseHTTPRequestHandler):
                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': visible},
                                  'finish_reason': None}],
                 })
-            elif sent['v'] and LAST_BLOCKED['v'] and not tools:
+            elif sent['v'] and LAST_BLOCKED['v']:
                 self._sse({
                     'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': '\n\n' + GUARDRAIL_NOTE},
                                  'finish_reason': None}],
                 })
-            if calls:
-                # clients accumulate streamed tool calls by index; without it
-                # the frame is dropped and only the text reaches Kilo
-                indexed = []
-                for i, c in enumerate(calls):
-                    piece = dict(c)
-                    piece['index'] = i
-                    indexed.append(piece)
-                self._sse({
-                    'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
-                    'choices': [{'index': 0, 'delta': {'tool_calls': indexed}, 'finish_reason': None}],
-                })
             self._sse({
                 'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
-                'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls' if calls else 'stop'}],
+                'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
                 'usage': usage_block(len(prompt), len(visible or '')),
             })
             try:
@@ -2674,33 +4076,488 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         answer = ask_serial(ask_quick, prompt, None, attachments, sid, 0, agent_mode)
-        retried = False
-        if LAST_BLOCKED['v'] and tools and last_user.strip() and len(prompt) > len(last_user) + 200:
-            retry = (tools_tail + ask_block) if tools_tail else last_user[:4000]
-            log('guardrail retry: %s' % ('tools+ask only' if tools_tail else 'bare question only'))
-            answer = ask_serial(ask_quick, retry, None, attachments, sid, 0, agent_mode)
-            retried = True
-
-        calls, visible = translate(answer)
-        if retried:
-            forget_head(head_text)
-        else:
-            commit_send(sid, hist_text, head_text)
+        visible = translate(answer)
+        commit_send(sid, hist_text, head_text)
         # 空回答 = 这条 thread 可能已经不在服务端了，下一轮整段重发
-        if not calls and not (visible or '').strip() and not LAST_BLOCKED['v']:
+        if not (visible or '').strip() and not LAST_BLOCKED['v']:
             forget_head(head_text)
         message = {'role': 'assistant', 'content': visible or None}
-        finish = 'stop'
-        if calls:
-            message['tool_calls'] = calls
-            finish = 'tool_calls'
         record_usage(len(prompt), len(visible or ''), model, mode, path, 200,
                      (time.time() - self._t0) * 1000)
         self._json(200, {
             'id': cid, 'object': 'chat.completion', 'created': created, 'model': model,
-            'choices': [{'index': 0, 'message': message, 'finish_reason': finish}],
+            'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
             'usage': usage_block(len(prompt), len(visible or '')),
         })
+
+    def _chat_magpie(self, payload, path, msgs, tools, tool_choice):
+        """带工具的请求：照搬 magpie handler.mjs 的 runTurn。
+
+        工具规格怎么写、对话怎么渲染、thread 怎么续、回复怎么解析，全部按上游来；
+        中继自己不再判断模型是不是在拒绝、不替它挑文件、不限工具轮数。
+        和上游不一样的地方只有这几处：
+          - 图片走中继已有的上传（上游是能内联就内联，放不下的记进 not delivered）；
+          - agent_mode 沿用中继的映射（_agent_mode_for），不保证等于上游的 modeFor；
+          - 单帧上限取上游 60 KB 和中继自己量的 MAX_BYTES 里小的那个；
+          - 被护栏整条拦下时保留中继原有的「去掉工具协议再发一次」。"""
+        convo = [m for m in msgs if m.get('role') not in ('system', 'developer')]
+        system_text = '\n\n'.join(mg_text_of(m.get('content')) for m in msgs
+                                  if m.get('role') in ('system', 'developer'))
+        agent_mode = _agent_mode_for(payload)
+        direct = _direct_backend()
+        base_custom = ((MG_CALLING_CONTEXT_TOOLS_DIRECT if direct else MG_CALLING_CONTEXT_TOOLS)
+                       if tools else (MG_CALLING_CONTEXT_DIRECT if direct else ''))
+        custom_prompt = ' '.join(p for p in (base_custom, MG_TOOLS_STILL_APPLY if tools else '',
+                                             MG_PLAIN_TEXT_NOTE) if p)
+        system_reserve = min(nbytes(system_text), MG_SYSTEM_PROMPT_RESERVE)
+        text_cap = max(8 * 1024, min(MG_UPSTREAM_TEXT_LIMIT, MAX_BYTES) - system_reserve
+                       - nbytes(custom_prompt) - 1024)
+        stats = {'truncated': False}
+        reanchor_at = max(0, int(math.floor(_mg_env_num('QUICK_TOOL_REANCHOR', 6))))
+
+        # ---- 这条对话接着哪条 thread：先严格前缀匹配，不行再按最后一条回复锚定 ----
+        scope = mg_session_scope('local', agent_mode, system_text)
+        hashes = mg_chain_hashes(scope, convo)
+        cont = mg_find_continuation(MG_SESSIONS, hashes, convo)
+        reuse = None
+        taken = []
+        via = 'new'
+        if cont:
+            taken.append([cont['key'], cont['entry']])
+            reuse = {'entry': cont['entry'], 'delta': cont['delta']}
+            via = 'strict'
+        else:
+            a = _mg_last_assistant(convo)
+            if a >= 3:
+                hit = MG_SESSIONS.find_entry(
+                    lambda e: (e.get('replyKey') == mg_reply_anchor(scope, convo[a])
+                               and e.get('tailKey') == mg_tail_anchor(scope, convo[a - 3:a])))
+                if hit:
+                    key, entry = hit
+                    delta = convo[a + 1:]
+                    if delta and all(mg_canon_role(m.get('role')) in ('user', 'tool', 'function')
+                                     for m in delta):
+                        MG_SESSIONS.take(key)
+                        taken.append([key, entry])
+                        reuse = {'entry': entry, 'delta': delta}
+                        via = 'fuzzy'
+        # handler.mjs 的 session-keyed fallback：内容匹配全断时（客户端会把我们发
+        # 出去的 note 也算进 assistant 回显，还可能压缩旧工具结果），会话边界仍然
+        # 认得这条对话，就接着最后一条 assistant 之后的内容发。工具结果的 id 必须
+        # 是这条 thread 发出去的调用，否则把别处的工具结果拼进来会串线。
+        # 上游用 x-magpie-session 头，中继没有这个头，改用「scope + 第一条消息的哈希」。
+        session_key = 'sess:' + scope + ':' + _mg_sha256(mg_canon_message(convo[0]) if convo else '')
+        if not reuse:
+            a = _mg_last_assistant(convo)
+            if a >= 0 and MG_SESSIONS.has(session_key):
+                delta = convo[a + 1:]
+                if delta and all(mg_canon_role(m.get('role')) in ('user', 'tool', 'function')
+                                 for m in delta):
+                    entry = MG_SESSIONS.take(session_key)
+                    result_ids = [m.get('tool_call_id') for m in delta
+                                  if mg_canon_role(m.get('role')) == 'tool' and m.get('tool_call_id')]
+                    ours = set(entry.get('callIds') or []) if entry else set()
+                    if entry and all(rid in ours for rid in result_ids):
+                        taken.append([session_key, entry])
+                        reuse = {'entry': entry, 'delta': delta}
+                        via = 'session'
+                    elif entry:
+                        MG_SESSIONS.set(session_key, entry)
+        log('magpie resume: via=%s msgs=%d scope=%s tail=%s'
+            % (via, len(convo), scope[:8], hashes[-1][:8]))
+
+        # ---- 工具协议：新 thread 发全量，续轮只发提醒（外加新出现工具的全量），
+        # 每 reanchor_at 个提醒轮重锚一次 ----
+        ent = reuse['entry'] if reuse else {}
+        prior = ent.get('specTurns')
+        if isinstance(prior, bool) or not isinstance(prior, (int, float)):
+            prior = reanchor_at
+        reanchor = bool(reuse and tools and reanchor_at > 0 and prior + 1 >= reanchor_at)
+        known = set(ent['toolNames']) if ent.get('toolNames') else None
+        added = [t for t in tools if not (known and t['name'] in known)] if reuse else []
+        if not tools:
+            preamble = ''
+        elif not reuse or reanchor:
+            preamble = mg_fit_preamble(tools, tool_choice, text_cap, stats)
+        else:
+            preamble = '\n\n'.join(p for p in (
+                mg_fit_preamble(added, tool_choice, text_cap, stats) if added else '',
+                mg_build_tool_preamble(tools, tool_choice, reminder=True)) if p)
+        known_names = list(known or []) if reuse else []
+        tool_names = list(dict.fromkeys(known_names + [t['name'] for t in tools]))
+        spec_turns = 0 if (reanchor or not reuse) else prior + 1
+        text_budget = max(4 * 1024, text_cap - nbytes(preamble))
+        schemas = {t['name']: t['parameters'] for t in tools}
+        arg_errors = []
+
+        def assemble(continuation, budget):
+            """按 runTurn 的算法拼这一轮要发的 user_message。continuation 为 None
+            表示新 thread（整段对话 + 全量工具协议）。"""
+            if continuation is None:
+                pre = mg_fit_preamble(tools, tool_choice, text_cap, stats) if tools else ''
+                names = [t['name'] for t in tools]
+                turns = 0
+                delta_msgs = convo[_mg_last_assistant(convo) + 1:]
+                tid = str(uuid.uuid4())
+            else:
+                pre, names, turns = preamble, tool_names, spec_turns
+                delta_msgs = continuation['delta']
+                tid = continuation['entry']['threadId']
+            # 图片只发这一轮的（上游的 imageSlice），走中继已有的上传
+            found = extract_images(delta_msgs)
+            uniq = []
+            seen = set()
+            for img in reversed(found):
+                if img['sha'] in seen:
+                    continue
+                seen.add(img['sha'])
+                uniq.append(img)
+            images = list(reversed(uniq))[-4:]
+            attachments = []
+            if images:
+                images = [i for i in images if not img_sent_before(tid, i['sha'])]
+                try:
+                    cfg = get_config_async(tid)
+                    for image in images:
+                        try:
+                            up = upload_attachment(image, cfg, tid)
+                            if up:
+                                attachments.append(up)
+                                img_mark_sent(tid, image['sha'])
+                        except Exception as e:
+                            log('image upload failed: ' + str(e))
+                except Exception as e:
+                    log('image upload skipped: ' + str(e))
+            # 上游：没送到的张数 = 超出上限的 + 上传失败的
+            not_delivered = max(0, len(uniq) - 4) + (len(images) - len(attachments))
+            image_note = MG_IMAGE_NOTE % not_delivered if not_delivered else ''
+            if continuation is None:
+                text = mg_render_transcript(convo, '', max_bytes=budget, stats=stats) + image_note
+            else:
+                prefix = mg_reuse_prefix(continuation['entry'])
+                text = (prefix + mg_render_delta(continuation['delta'],
+                                                max_bytes=budget - nbytes(prefix), stats=stats)
+                        + image_note)
+            wire = (pre + '\n\n' + text) if pre else text
+            if nbytes(wire) > text_cap:
+                # 实在放不下：先扔工具协议，保住用户这条消息（上游原话：工具调用降级，回答不降级）
+                wire = text if nbytes(text) <= text_cap else mg_cap_text(text, text_cap)
+                stats['truncated'] = True
+            if not wire.strip():
+                wire = '(empty)'
+            log('magpie turn: reused=%s preamble=%dB text=%dB wire=%dB images=%d/%d thread=%s'
+                % (continuation is not None, nbytes(pre), nbytes(text), nbytes(wire),
+                   len(attachments), len(uniq), tid[:8]))
+            return {'thread_id': tid, 'preamble': pre, 'tool_names': names, 'spec_turns': turns,
+                    'attachments': attachments, 'text': text, 'wire': wire}
+
+        exact = {t['name'] for t in tools}
+        lower = {t['name'].lower(): t['name'] for t in tools}
+
+        def canon_client_tool(name):
+            """上游 canonClientTool：先精确匹配，再不分大小写；发出去用客户端的写法。"""
+            if not exact or not isinstance(name, str) or not name:
+                return None
+            if name in exact:
+                return name
+            return lower.get(name.lower())
+
+        def new_salvage():
+            return {'canon': canon_client_tool, 'calls': [], 'pending': set(), 'ids': set()}
+
+        turn = assemble(reuse, text_budget)
+        reused = bool(reuse)
+        salvage = new_salvage()
+
+        def run_turn():
+            return ask_serial(ask_quick, turn['wire'], None, turn['attachments'], turn['thread_id'],
+                               0, agent_mode, custom=custom_prompt, system=system_text, salvage=salvage)
+
+        def restore_taken():
+            for k, e in taken:
+                if not MG_SESSIONS.has(k):
+                    MG_SESSIONS.set(k, e)
+
+        try:
+            answer = run_turn()
+            if reused and not answer.strip() and not salvage['calls'] and not LAST_BLOCKED['v']:
+                raise _MgThreadDead('empty answer')
+        except Exception as e:
+            if not reused or _mg_no_fresh_retry(e):
+                # 这一轮没成：把取走的会话项放回去，否则一次 5xx 就把整段对话的 thread 丢了
+                restore_taken()
+                raise
+            # 上游：缓存的 thread 在服务端可能已经没了，换一条新 thread 把整段对话重发一次
+            log('reused thread failed (%s); retrying once on a fresh thread with the full transcript'
+                % str(e)[:200])
+            taken = []            # 死掉的就是那条 thread，没有东西要放回去
+            reuse = None
+            turn = assemble(None, text_budget)     # 上游沿用原来的 turnBudget
+            if nbytes(turn['wire']) > text_cap:
+                turn['wire'] = mg_cap_text(turn['wire'], text_cap)
+            turn['wire'] = turn['wire'].strip() or '(empty)'
+            salvage = new_salvage()
+            answer = run_turn()
+
+        # 中继原有的护栏重试：整段被挡时去掉工具协议、同一 thread 再发一次
+        last_user = next((mg_text_of(m.get('content')) for m in reversed(convo)
+                          if m.get('role') == 'user'), '')
+        retried = False
+        if (LAST_BLOCKED['v'] and last_user.strip() and nbytes(turn['preamble'])
+                and nbytes(turn['wire']) > nbytes(last_user) + 200):
+            log('guardrail retry: transcript only (no tool preamble)')
+            salvage = new_salvage()
+            answer = ask_serial(ask_quick, turn['text'], None, turn['attachments'],
+                                turn['thread_id'], 0, agent_mode, custom=custom_prompt,
+                                system=system_text, salvage=salvage)
+            retried = True
+            if LAST_BLOCKED['v']:
+                log('guardrail retry also blocked')
+        clipped_system = bool(LAST_CLIPPED['v'])
+
+        # ---- 解析回复（上游的 emitParsed / parser.end / sources.end）----
+        events = []            # 按产生顺序：('text', s) / ('tool_call', id, name, 参数 JSON) / ('note', 文本)
+        state_text = ''
+        state_calls = []       # 上游 state.calls：[{id, name}]
+        tool_calls = []        # OpenAI 形状
+        salvage_calls = []
+        dropped_call = None
+        parser = MgToolCallParser()
+        sources = MgSourcesStripper()
+
+        def emit_parsed(r):
+            nonlocal state_text
+            text = sources.push(r['text']) if r['text'] else ''
+            if text:
+                state_text += text
+                events.append(('text', text))
+            for c in r['calls']:
+                call_id = mg_new_call_id()
+                state_calls.append({'id': call_id, 'name': c['name']})
+                args_obj, problems = mg_fix_call_arguments(schemas, c['name'], c['arguments'])
+                if problems:
+                    arg_errors.append('%s: %s' % (c['name'], ', '.join(problems)))
+                    events.append(('note', MG_NOTE_ARG_SCHEMA % (c['name'], ', '.join(problems))))
+                args = _js_json({} if args_obj is None else args_obj)
+                tool_calls.append({'id': call_id, 'type': 'function',
+                                   'function': {'name': c['name'], 'arguments': args}})
+                events.append(('tool_call', call_id, c['name'], args))
+
+        if salvage['calls']:
+            # 原生通道抢救：上游在这一步就停了，不再走 parser.end()
+            emit_parsed(parser.push(answer) if answer else {'text': '', 'calls': []})
+            for c in salvage['calls']:
+                call_id = mg_new_call_id()
+                state_calls.append({'id': call_id, 'name': c['name']})
+                salvage_calls.append(c)
+                raw = c.get('arguments')
+                try:
+                    raw = json.loads(raw) if isinstance(raw, str) else raw
+                except ValueError:
+                    raw = {}
+                args_obj, problems = mg_fix_call_arguments(schemas, c['name'], raw)
+                if problems:
+                    arg_errors.append('%s: %s' % (c['name'], ', '.join(problems)))
+                    events.append(('note', MG_NOTE_ARG_SCHEMA % (c['name'], ', '.join(problems))))
+                c['arguments'] = _js_json({} if args_obj is None else args_obj)
+                tool_calls.append({'id': call_id, 'type': 'function',
+                                   'function': {'name': c['name'], 'arguments': c['arguments']}})
+                events.append(('tool_call', call_id, c['name'], c['arguments']))
+        else:
+            emit_parsed(parser.push(answer) if answer else {'text': '', 'calls': []})
+            tail = parser.end()
+            if tail['text']:
+                emit_parsed({'text': tail['text'], 'calls': []})
+            for c in tail['calls'] or []:
+                call_id = mg_new_call_id()
+                state_calls.append({'id': call_id, 'name': c['name']})
+                args_obj, problems = mg_fix_call_arguments(schemas, c['name'], c['arguments'])
+                if problems:
+                    arg_errors.append('%s: %s' % (c['name'], ', '.join(problems)))
+                    events.append(('note', MG_NOTE_ARG_SCHEMA % (c['name'], ', '.join(problems))))
+                args = _js_json({} if args_obj is None else args_obj)
+                tool_calls.append({'id': call_id, 'type': 'function',
+                                   'function': {'name': c['name'], 'arguments': args}})
+                events.append(('tool_call', call_id, c['name'], args))
+            if tail['dropped']:
+                dropped_call = {'reason': tail['dropped'], 'name': tail['droppedName'] or ''}
+                events.append(('note', MG_NOTE_UNTERMINATED if tail['dropped'] == 'unterminated'
+                               else MG_NOTE_INVALID))
+                # 上游：一个工具调用都没有的一轮会让 agent 客户端停下来等用户，所以
+                # 塞一个不存在工具的占位调用，客户端回一条错误结果、循环接着走。
+                if not state_calls:
+                    call_id = mg_new_call_id()
+                    args = _js_json({'tool': dropped_call['name'], 'reason': tail['dropped']})
+                    state_calls.append({'id': call_id, 'name': MG_INVALID_CALL_TOOL})
+                    tool_calls.append({'id': call_id, 'type': 'function',
+                                       'function': {'name': MG_INVALID_CALL_TOOL, 'arguments': args}})
+                    events.append(('tool_call', call_id, MG_INVALID_CALL_TOOL, args))
+            rest = sources.end()
+            if rest:
+                state_text += rest
+                events.append(('text', rest))
+        if stats['truncated'] or clipped_system:
+            events.append(('note', MG_TRUNCATED_NOTE))
+
+        if LAST_BLOCKED['v']:
+            state_text, state_calls, tool_calls = GUARDRAIL_NOTE, [], []
+            events = [('text', GUARDRAIL_NOTE)]
+
+        # ---- 记住这条对话停在哪，下一次请求接着用 ----
+        if LAST_BLOCKED['v'] or retried:
+            # 护栏重试发的是另一版内容，thread 里到底落了多少说不清：不存也不放回，
+            # 下一轮整段重发（和中继原来的 forget_head 一个意思）
+            log('guardrail blocked; thread state discarded')
+        elif state_text or state_calls:
+            reply = mg_reply_message(state_text, state_calls)
+            key = mg_extend_hash(hashes[len(convo)], reply)
+            # 上游的「反应式重锚」：这一轮带着工具结果进来，模型却只回了文字（正是只发
+            # 提醒的续轮会漂成的样子），下一轮无条件重发全量工具协议。
+            answered_work = bool(reuse and any(mg_canon_role(m.get('role')) == 'tool'
+                                               for m in reuse['delta']))
+            # 参数不合 schema 也重锚：只发提醒的续轮里模型看不到参数类型，光靠一句
+            # 「参数错了」它下一轮多半照抄同样的错，重发全量协议才刹得住。
+            drifted = bool(answered_work and not state_calls) or bool(arg_errors)
+            corrective = {'specTurns': reanchor_at if drifted else turn['spec_turns']}
+            if salvage_calls:
+                corrective['salvageCalls'] = salvage_calls
+            if dropped_call:
+                corrective['droppedCall'] = dropped_call
+            if arg_errors:
+                corrective['argErrors'] = arg_errors[:3]
+            entry = {
+                'threadId': turn['thread_id'], 'toolNames': turn['tool_names'],
+                'replyKey': mg_reply_anchor(scope, reply),
+                'tailKey': mg_tail_anchor(scope, convo[-3:]),
+                **corrective}
+            MG_SESSIONS.set(key, entry)
+            # session-keyed 兜底项每轮都重写，内容匹配怎么被改写都能认出这条会话；
+            # callIds 用来确认下一轮的工具结果确实是这条 thread 发出去的调用。
+            MG_SESSIONS.set(session_key, dict(entry, callIds=[c['id'] for c in state_calls]))
+        else:
+            restore_taken()
+        log('magpie reply: reused=%s text_len=%d calls=%d notes=%d dropped=%s truncated=%s '
+            'arg_errors=%d blocked=%s'
+            % (reused, len(state_text), len(tool_calls), sum(1 for e in events if e[0] == 'note'),
+               dropped_call['reason'] if dropped_call else None, bool(stats['truncated']),
+               len(arg_errors), LAST_BLOCKED['v']))
+        if not tool_calls and state_text:
+            log('no_tool_block_answer=' + state_text[:500].replace('\n', ' '))
+
+        cid = 'chatcmpl-' + uuid.uuid4().hex[:12]
+        created = int(time.time())
+        model = payload.get('model') or MODEL
+        mode = 'delta' if reused else 'full'
+        prompt_len = len(turn['wire'])
+        if payload.get('stream'):
+            if not getattr(self, '_sse_started', False):
+                self._sse_start()
+            sent_role = {'v': False}
+
+            def role_chunk():
+                if not sent_role['v']:
+                    sent_role['v'] = True
+                    self._sse({
+                        'id': cid, 'object': 'chat.completion.chunk', 'created': created,
+                        'model': model,
+                        'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''},
+                                     'finish_reason': None}],
+                    })
+
+            def chunk(delta):
+                self._sse({
+                    'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
+                    'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}],
+                })
+
+            tool_index = 0
+            for ev in events:
+                if ev[0] == 'text':
+                    role_chunk()
+                    chunk({'content': ev[1]})
+                elif ev[0] == 'tool_call':
+                    role_chunk()
+                    chunk({'tool_calls': [{'index': tool_index, 'id': ev[1], 'type': 'function',
+                                           'function': {'name': ev[2], 'arguments': ev[3]}}]})
+                    tool_index += 1
+                else:
+                    role_chunk()
+                    chunk({'content': '\n\n> ' + ev[1]})
+            role_chunk()
+            self._sse({
+                'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
+                'choices': [{'index': 0, 'delta': {},
+                             'finish_reason': 'tool_calls' if tool_index else 'stop'}],
+                'usage': usage_block(prompt_len, len(state_text)),
+            })
+            try:
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+            except Exception:
+                pass
+            record_usage(prompt_len, len(state_text), model, mode, path, 200,
+                         (time.time() - self._t0) * 1000)
+            return
+
+        message = {'role': 'assistant', 'content': state_text}
+        if tool_calls:
+            message['tool_calls'] = tool_calls
+        record_usage(prompt_len, len(state_text), model, mode, path, 200,
+                     (time.time() - self._t0) * 1000)
+        self._json(200, {
+            'id': cid, 'object': 'chat.completion', 'created': created, 'model': model,
+            'choices': [{'index': 0, 'message': message,
+                         'finish_reason': 'tool_calls' if tool_calls else 'stop'}],
+            'usage': usage_block(prompt_len, len(state_text)),
+        })
+
+
+def _agent_mode_for(payload):
+    """请求里的 model 透传成 Quick 的 agent_mode（smart / balance 等）。回显名
+    quick-client 不是真模式，落到 QUICK_AGENT_MODE / balance 的默认值。
+    关键：把 smart 强制重定向到 balance，避免走设备代理通道（会导致 outpost 离线、
+    图片不可见、身份校验更严）。"""
+    req_mode = str(payload.get('model') or '').strip()
+    if req_mode == 'smart':
+        return 'balance'
+    if req_mode and req_mode != MODEL:
+        return req_mode
+    return os.environ.get('QUICK_AGENT_MODE') or 'balance'
+
+
+class _MgThreadDead(Exception):
+    """续用的 thread 回了个空回答：按上游的说法，多半是它在服务端已经没了。"""
+
+
+LAST_CLIPPED = {'v': False}      # 这一轮客户端的 system 文本是否被截过（上游 clippedSystem）
+_MG_DIRECT = {'v': None}
+
+
+def _mg_env_num(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except Exception:
+        return float(default)
+
+
+def _mg_last_assistant(convo):
+    for i in range(len(convo) - 1, -1, -1):
+        if mg_canon_role(convo[i].get('role')) == 'assistant':
+            return i
+    return -1
+
+
+def _direct_backend():
+    """上游的 outpost.direct：会话没挂 outpost，也就没有可用的设备，这时 custom_prompt
+    里可以直说「内置的设备工具在这里跑不了」。中继里对应的是连接 URL 上没有
+    outpostId。只取一次；取不到就按「有 outpost」算，那句直说的话不说。"""
+    if _MG_DIRECT['v'] is None:
+        try:
+            _MG_DIRECT['v'] = not _qs(get_config()['url'], 'outpostId', '')
+        except Exception as e:
+            log('direct backend check failed: %s' % str(e)[:120])
+            _MG_DIRECT['v'] = False
+    return _MG_DIRECT['v']
 
 
 # --------------------------------------------------------------------------

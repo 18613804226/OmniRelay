@@ -19,10 +19,11 @@ if not defined QUICK_FILE_CHARS   set "QUICK_FILE_CHARS=36000"
 if not defined QUICK_MAX_FILES    set "QUICK_MAX_FILES=3"
 if not defined QUICK_AGENT_MODE   set "QUICK_AGENT_MODE=smart"
 if not defined QUICK_THINKING     set "QUICK_THINKING=medium"
-rem Optional: point this at the repo the agent should work in. Leave it unset
-rem and nothing is inlined into the prompt - the model then reads files with its
-rem own tools, which is the path this proxy is tuned for anyway.
-rem set "QUICK_WORKSPACE=D:\your\project"
+rem Point this at the repo the agent should work in: the first turn then inlines
+rem the most relevant files, and the proxy can auto-read files the model asks for.
+rem Leave it unset and the model gets no files - it just asks the user to paste
+rem code, which dead-ends the turn.
+set "QUICK_WORKSPACE=D:\personal\ai-agent-server"
 if not defined QUICK_NO_INJECT    set "QUICK_NO_INJECT=0"
 rem What /v1/models reports to Kilo. 'auto' = use the window the server itself
 rem reports (turn_usage says 1000000), capped at 200000. A small number makes
