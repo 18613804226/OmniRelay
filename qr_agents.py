@@ -27,24 +27,77 @@ def _candidates():
     yield os.path.join(home, '.kilo', 'kilo.json')
 
 
+def _split_line_comment(line):
+    """在字符串外部查找 // 注释位置，返回 (代码部分, 注释部分)。"""
+    in_str = False
+    esc = False
+    n = len(line)
+    for idx in range(n - 1):
+        ch = line[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == '/' and line[idx + 1] == '/':
+                return line[:idx], line[idx:]
+    return line, ''
+
+
 def _insert_kv(text, key, value):
-    """在最后一个 } 前插入一个键，尽量保持缩进。"""
+    """在最后一个 } 前插入一个键，兼容 JSONC 尾逗号和 // 行注释。"""
     i = text.rfind('}')
     if i < 0:
         return '{\n  %s: %s\n}\n' % (json.dumps(key), json.dumps(value, ensure_ascii=False))
-    head = text[:i].rstrip()
-    sep = ',' if head and not head.endswith('{') else ''
-    line = '%s\n  %s: %s\n' % (sep, json.dumps(key), json.dumps(value, ensure_ascii=False))
-    return head + line + text[i:]
+    head = text[:i]
+    lines = head.splitlines(keepends=True)
+    need_comma = False
+    target_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        code, _cmt = _split_line_comment(lines[idx])
+        stripped = code.rstrip()
+        if not stripped:
+            continue
+        target_idx = idx
+        need_comma = not (stripped.endswith('{') or stripped.endswith(','))
+        break
+    if need_comma and target_idx >= 0:
+        raw_line = lines[target_idx]
+        nl = '\n' if raw_line.endswith('\n') else ''
+        body = raw_line[:-1] if nl else raw_line
+        code, cmt = _split_line_comment(body)
+        code_r = code.rstrip()
+        ws = code[len(code_r):]
+        lines[target_idx] = code_r + ',' + ws + cmt + nl
+        head = ''.join(lines)
+    head_r = head.rstrip('\r\n')
+    tail = text[i:]
+    return '%s\n  %s: %s\n%s' % (head_r, json.dumps(key), json.dumps(value, ensure_ascii=False), tail)
 
 
 def patch_jsonc(text, updates):
     """只替换已有键的值；缺失的键插到末尾。保留注释、顺序和缩进。"""
+    val_pat = r'(?:"(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?)'
     for key, value in updates.items():
-        pat = re.compile(r'("%s"\s*:\s*)"(?:[^"\\]|\\.)*"' % re.escape(key))
+        pat = re.compile(r'^([ \t]*"%s"\s*:\s*)%s' % (re.escape(key), val_pat))
         repl = json.dumps(value, ensure_ascii=False)
-        if pat.search(text):
-            text = pat.sub(lambda m: m.group(1) + repl, text, count=1)
+        lines = text.splitlines(keepends=True)
+        replaced = False
+        for idx, line in enumerate(lines):
+            code, cmt = _split_line_comment(line.rstrip('\r\n'))
+            m = pat.match(code)
+            if m:
+                nl = '\r\n' if line.endswith('\r\n') else ('\n' if line.endswith('\n') else '')
+                lines[idx] = m.group(1) + repl + code[m.end():] + cmt + nl
+                replaced = True
+                break
+        if replaced:
+            text = ''.join(lines)
         else:
             text = _insert_kv(text, key, value)
     return text

@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 rem ---------------------------------------------------------------
 rem  Quick reverse proxy (python)   ASCII only on purpose:
 rem  Chinese text inside a .bat breaks cmd.exe parsing on a GBK
@@ -23,7 +23,7 @@ rem Point this at the repo the agent should work in: the first turn then inlines
 rem the most relevant files, and the proxy can auto-read files the model asks for.
 rem Leave it unset and the model gets no files - it just asks the user to paste
 rem code, which dead-ends the turn.
-set "QUICK_WORKSPACE=D:\personal\ai-agent-server"
+if not defined QUICK_WORKSPACE set "QUICK_WORKSPACE=D:\personal\ai-agent-server"
 if not defined QUICK_NO_INJECT    set "QUICK_NO_INJECT=0"
 rem What /v1/models reports to Kilo. 'auto' = use the window the server itself
 rem reports (turn_usage says 1000000), capped at 200000. A small number makes
@@ -94,7 +94,7 @@ echo context   = %QUICK_CONTEXT_TOKENS% (auto = use the window the server report
 echo.
 
 echo [1/2] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py"
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_magpie.py" "%~dp0qr_ws.py" "%~dp0qr_workspace.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py"
 if errorlevel 1 (
   echo.
   echo [ERROR] one of the .py files has a syntax error - note the line number above.

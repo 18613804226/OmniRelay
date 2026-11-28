@@ -335,8 +335,11 @@ python quick_proxy.py --server
 | 文件 | 作用 |
 |---|---|
 | `quick_proxy.py` | 命令行入口，只负责导入运行时并调用 `main()`；`.bat` 和 PyInstaller 的入口保持不变 |
-| `qr_runtime.py` | HTTP / SSE 服务、WebSocket 帧、提示词构建、工具调用解析与压缩 |
-| `qr_common.py` | 共享的路径、环境配置、日志、发送状态和 HTTP 小工具 |
+| `qr_runtime.py` | HTTP / SSE 服务与多协议路由调度，并向下导出各子模块符号以保持兼容 |
+| `qr_magpie.py` | Magpie 工具调用协议、流式标签解析、Schema 校验与会话存储 |
+| `qr_ws.py` | RFC6455 WebSocket 客户端、Quick 帧编解码、连接池与轮次驱动 |
+| `qr_workspace.py` | 工作区检索、消息瘦身、图片提取、历史压缩与兼容解析 |
+| `qr_common.py` | 共享的路径、环境配置、日志轮转、原子写、发送状态与 HTTP 工具 |
 | `qr_auth.py` | 凭据读取、连接配置、access token 读取与续期 |
 | `qr_diagnostics.py` | 离线 `selftest` 和只读探针（`--probe`、`--authscan` 等） |
 | `qr_protocols.py` | Anthropic Messages / OpenAI Responses / Gemini → OpenAI Chat 的协议翻译 |
@@ -348,7 +351,7 @@ python quick_proxy.py --server
 | `assets\quick-ui.ico` | 打包用的图标源文件（多尺寸 16..256） |
 | `state\` | 运行期产物：日志、令牌缓存、会话 id、用量与请求记录（自动生成，已 gitignore） |
 
-`qr_runtime.py` 在定义完成后导入 `qr_auth`；`qr_diagnostics` 由 `main()` 按需导入。`qr_auth` / `qr_diagnostics` 通过 `qr_common` 共享路径、日志和发送状态，因此两个模块都可以被单独 `import`。PyInstaller 会沿 import 自动把 `qr_*.py` 打进同一个 exe。
+`qr_runtime.py` 汇总导出了 `qr_common` / `qr_auth` / `qr_magpie` / `qr_ws` / `qr_workspace`；`qr_diagnostics` 由 `main()` 按需导入。各子模块按严格单向依赖组织，避免循环引用。PyInstaller 会沿 import 自动把 `qr_*.py` 打进同一个 exe。
 
 ---
 
@@ -378,9 +381,6 @@ python -m PyInstaller --onefile --clean --noconfirm --name quick-proxy --distpat
 # 3. 打包界面程序（无控制台窗口；图标要写绝对路径）
 python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --clean --noconfirm --name quick-ui --distpath dist --workpath build --specpath build qr_ui.py
 ```
-
-> [!IMPORTANT]
-> 打包**不能**去掉对凭据管理器的依赖（这正是设计目的：令牌靠它保持新鲜）。
 
 ---
 

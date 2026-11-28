@@ -16,7 +16,7 @@ def _gui_main():
     try:
         import qr_ui
     except Exception as e:
-        print('图形界面不可用（需要 tkinter）：%s' % e)
+        print('图形界面不可用：%s' % e)
         print('改用命令行模式：python quick_proxy.py --server')
         server_main()
         return

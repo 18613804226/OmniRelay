@@ -12,19 +12,37 @@ import uuid
 def _text_of(content):
     if isinstance(content, str):
         return content
+    if isinstance(content, dict):
+        if isinstance(content.get('parts'), list):
+            return _text_of(content['parts'])
+        if isinstance(content.get('text'), str):
+            return content['text']
     if isinstance(content, list):
         out = []
         for p in content:
             if isinstance(p, dict):
                 if p.get('type') in ('text', 'input_text', 'output_text') or isinstance(p.get('text'), str):
                     out.append(p.get('text') or '')
-                elif p.get('type') == 'image_url':
-                    iu = p.get('image_url') or {}
-                    url = iu.get('url') if isinstance(iu, dict) else iu
-                    if url:
-                        out.append('data:image/png;base64,')
         return '\n'.join(x for x in out if x)
     return '' if content is None else str(content)
+
+
+def _collapse_parts(parts):
+    if not parts:
+        return None
+    if any(isinstance(p, dict) and p.get('type') != 'text' for p in parts):
+        return parts
+    return '\n'.join(p.get('text', '') for p in parts if isinstance(p, dict)) or None
+
+
+def gemini_model_from_path(path):
+    prefix = '/v1beta/models/'
+    if not path or not path.startswith(prefix):
+        return ''
+    tail = path[len(prefix):].split(':', 1)[0].strip('/')
+    if tail.startswith('models/'):
+        tail = tail[len('models/'):]
+    return tail
 
 
 def estimate_tokens(text):
@@ -51,7 +69,9 @@ def anthropic_to_openai(p):
                     parts.append({'type': 'text', 'text': b.get('text') or ''})
                 elif t == 'image':
                     src = b.get('source') or {}
-                    if src.get('data'):
+                    if src.get('type') == 'url' and src.get('url'):
+                        parts.append({'type': 'image_url', 'image_url': {'url': src['url']}})
+                    elif src.get('data'):
                         parts.append({'type': 'image_url',
                                       'image_url': {'url': 'data:%s;base64,%s' % (
                                           src.get('media_type') or 'image/png', src['data'])}})
@@ -68,7 +88,7 @@ def anthropic_to_openai(p):
                 msgs.extend(tool_results)
             if parts or tool_calls:
                 msg = {'role': 'assistant' if role == 'assistant' else 'user',
-                       'content': '\n'.join(x.get('text', '') for x in parts) or None}
+                       'content': _collapse_parts(parts)}
                 if tool_calls:
                     msg['tool_calls'] = tool_calls
                 msgs.append(msg)
@@ -170,9 +190,35 @@ def responses_to_openai(p):
                 continue
             role = it.get('role') or 'user'
             content = it.get('content')
-            if it.get('type') == 'function_call_output':
+            if it.get('type') == 'function_call':
+                args = it.get('arguments')
+                if not isinstance(args, str):
+                    args = json.dumps(args or {}, ensure_ascii=False)
+                tc = {'id': it.get('call_id') or it.get('id') or ('call_' + uuid.uuid4().hex[:8]),
+                      'type': 'function',
+                      'function': {'name': it.get('name') or '', 'arguments': args}}
+                if msgs and msgs[-1].get('role') == 'assistant' and 'tool_calls' in msgs[-1]:
+                    msgs[-1]['tool_calls'].append(tc)
+                else:
+                    msgs.append({'role': 'assistant', 'content': None, 'tool_calls': [tc]})
+            elif it.get('type') == 'function_call_output':
                 msgs.append({'role': 'tool', 'tool_call_id': it.get('call_id') or '',
                              'content': _text_of(it.get('output'))})
+            elif isinstance(content, list):
+                parts = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        parts.append({'type': 'text', 'text': str(part)})
+                        continue
+                    pt = part.get('type')
+                    if pt in ('text', 'input_text', 'output_text') or isinstance(part.get('text'), str):
+                        parts.append({'type': 'text', 'text': part.get('text') or ''})
+                    elif pt in ('input_image', 'image_url'):
+                        iu = part.get('image_url')
+                        url = iu.get('url') if isinstance(iu, dict) else iu
+                        if url:
+                            parts.append({'type': 'image_url', 'image_url': {'url': url}})
+                msgs.append({'role': role, 'content': _collapse_parts(parts) or ''})
             else:
                 msgs.append({'role': role, 'content': _text_of(content)})
     tools = []
@@ -250,22 +296,24 @@ def gemini_to_openai(p):
                 continue
             if 'text' in part:
                 parts.append({'type': 'text', 'text': part['text']})
-            elif 'inline_data' in part:
-                d = part['inline_data'] or {}
-                parts.append({'type': 'image_url', 'image_url': {'url': 'data:%s;base64,%s' % (
-                    d.get('mime_type') or 'image/png', d.get('data') or '')}})
-            elif 'functionCall' in part:
-                fc = part['functionCall'] or {}
+            elif 'inlineData' in part or 'inline_data' in part:
+                d = part.get('inlineData') or part.get('inline_data') or {}
+                mime = d.get('mimeType') or d.get('mime_type') or 'image/png'
+                if d.get('data'):
+                    parts.append({'type': 'image_url', 'image_url': {'url': 'data:%s;base64,%s' % (
+                        mime, d['data'])}})
+            elif 'functionCall' in part or 'function_call' in part:
+                fc = part.get('functionCall') or part.get('function_call') or {}
                 calls.append({'id': 'call_' + uuid.uuid4().hex[:8], 'type': 'function',
                               'function': {'name': fc.get('name') or '',
                                            'arguments': json.dumps(fc.get('args') or {},
                                                                    ensure_ascii=False)}})
-            elif 'functionResponse' in part:
-                fr = part['functionResponse'] or {}
+            elif 'functionResponse' in part or 'function_response' in part:
+                fr = part.get('functionResponse') or part.get('function_response') or {}
                 msgs.append({'role': 'tool', 'tool_call_id': fr.get('name') or '',
                              'content': json.dumps(fr.get('response') or {}, ensure_ascii=False)})
         if parts or calls:
-            m = {'role': role, 'content': '\n'.join(x.get('text', '') for x in parts) or None}
+            m = {'role': role, 'content': _collapse_parts(parts)}
             if calls:
                 m['tool_calls'] = calls
             msgs.append(m)
@@ -323,7 +371,10 @@ def openai_to_gemini(resp, model='quick'):
 
 
 def gemini_chunks(resp, model='quick'):
-    yield openai_to_gemini(resp, model)
+    if isinstance(resp, dict) and 'candidates' in resp:
+        yield resp
+    else:
+        yield openai_to_gemini(resp, model)
 
 
 def gemini_tokens(p):

@@ -17,7 +17,7 @@ import uuid
 from urllib.parse import quote, unquote, urlsplit
 
 from qr_common import (AUTH_FILE, BASE, CAPTURE, NEW_SESSION_EACH,
-                       active_sid, log, state_path)
+                       active_sid, atomic_write_json, log, state_path)
 from qr_common import _opener  # noqa: F401
 
 
@@ -25,14 +25,30 @@ from qr_common import _opener  # noqa: F401
 # credentials
 # --------------------------------------------------------------------------
 
+_FILE_CACHE = {}
+_FILE_CACHE_LOCK = threading.Lock()
+
+
 def read_if_exists(path):
+    if not path:
+        return ''
     try:
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                return f.read()
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
     except Exception:
-        pass
-    return ''
+        return ''
+    with _FILE_CACHE_LOCK:
+        hit = _FILE_CACHE.get(path)
+        if hit and hit[0] == sig:
+            return hit[1]
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            txt = f.read()
+        with _FILE_CACHE_LOCK:
+            _FILE_CACHE[path] = (sig, txt)
+        return txt
+    except Exception:
+        return ''
 
 
 def grab(text, key):
@@ -405,6 +421,7 @@ def _cred_groups(keep_prefix=True):
 
 TOKEN_CACHE = state_path('quick-token.json')
 _TOKEN_LOCK = threading.Lock()
+_MEM_TOKEN = {'token': '', 'exp': 0.0}
 # 续期失败后冷却一段时间：一次请求最多打十几个端点，失败还每请求重试的话，
 # 既拖慢每一轮，也会让 AWS 那边直接把 client 限流。
 _REFRESH_BLOCK = {'until': 0.0, 'reason': ''}
@@ -449,10 +466,15 @@ def _token_cache_read():
 
 
 def _token_cache_write(token, expires_at):
+    _MEM_TOKEN['token'] = token or ''
     try:
-        with open(TOKEN_CACHE, 'w', encoding='utf-8') as f:
-            json.dump({'access_token': token, 'expires_at': expires_at,
-                       'saved_at': time.time()}, f)
+        _MEM_TOKEN['exp'] = float(expires_at or 0)
+    except Exception:
+        _MEM_TOKEN['exp'] = 0.0
+    try:
+        atomic_write_json(TOKEN_CACHE, {
+            'access_token': token, 'expires_at': expires_at, 'saved_at': time.time()
+        })
     except Exception as e:
         log('token cache write failed: ' + str(e)[:120])
 
@@ -853,6 +875,8 @@ def _fresh_token(force=False):
     """
     now = time.time()
     with _TOKEN_LOCK:
+        if not force and _MEM_TOKEN['token'] and _MEM_TOKEN['exp'] - now > 600:
+            return _MEM_TOKEN['token']
         cache = _token_cache_read()
         cached = cache.get('access_token') or ''
         try:
@@ -860,6 +884,8 @@ def _fresh_token(force=False):
         except Exception:
             cached_exp = 0.0
         if cached and cached_exp - now > 600:
+            _MEM_TOKEN['token'] = cached
+            _MEM_TOKEN['exp'] = cached_exp
             return cached
         try:
             cred = _cred_json() or {}

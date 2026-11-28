@@ -8,11 +8,14 @@ qr_runtime、qr_auth、qr_diagnostics 都从这里导入，避免运行时与凭
 
 import hashlib
 import json
+import logging
+import logging.handlers
 import os
 import re
 import shutil
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -188,21 +191,61 @@ def ask_serial(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 _log_lock = threading.Lock()
+_log_handler = None
+
+
+def _get_log_handler():
+    global _log_handler
+    if _log_handler is None:
+        parent = os.path.dirname(os.path.abspath(LOG))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        _log_handler = logging.handlers.RotatingFileHandler(
+            LOG, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8', delay=True)
+    return _log_handler
 
 
 def log(msg):
     line = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()) + '.' + \
-        ('%03d' % (int(time.time() * 1000) % 1000)) + 'Z ' + str(msg) + '\n'
+        ('%03d' % (int(time.time() * 1000) % 1000)) + 'Z ' + str(msg)
     with _log_lock:
         try:
-            with open(LOG, 'a', encoding='utf-8') as f:
-                f.write(line)
+            h = _get_log_handler()
+            if h.stream is None:
+                h.stream = h._open()
+            if h.shouldRollover(logging.LogRecord('qr', logging.INFO, '', 0, line, (), None)):
+                h.doRollover()
+            h.stream.write(line + '\n')
+            h.flush()
         except Exception:
             pass
 
 
+def atomic_write_json(path, obj, indent=None):
+    """在目标同目录创建唯一临时文件并原子替换，避免跨盘失败和并发写冲突。"""
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, ensure_ascii=False, indent=indent)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def jdump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def nbytes(text):
+    return len((text or '').encode('utf-8'))
 
 
 # --------------------------------------------------------------------------
@@ -232,6 +275,7 @@ def _state_path():
 
 _STATE = {'items': {}, 'last': SESSION_ID}
 _STATE_LOCK = threading.Lock()
+_STATE_SAVE_LOCK = threading.Lock()
 # selftest 会造一份假历史，不能让它把真实进度写进磁盘
 _STORE_ON = {'v': True}
 
@@ -279,13 +323,11 @@ def state_save():
         return
     with _STATE_LOCK:
         snap = {'items': dict(_STATE['items']), 'last': _STATE['last']}
-    tmp = _state_path() + '.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(snap, f, ensure_ascii=False)
-        os.replace(tmp, _state_path())
-    except Exception as e:
-        log('send-state save failed: ' + str(e)[:120])
+    with _STATE_SAVE_LOCK:
+        try:
+            atomic_write_json(_state_path(), snap)
+        except Exception as e:
+            log('send-state save failed: ' + str(e)[:120])
 
 
 def active_sid():

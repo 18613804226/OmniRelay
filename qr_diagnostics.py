@@ -431,6 +431,91 @@ def selftest():
               len(sp) == 1 and sp[0]['sid'] == sz[0]['sid']
               and sp[0]['text'].startswith('[Client tool calling — reminder]'),
               repr(sp[0]['text'][:120]))
+
+        # ---- Phase 2: _chat_magpie 真流式输出 + 安全重试 ----
+        import io as _io
+
+        class FakeStreamHandler(Handler):
+            def __init__(self):
+                self.wfile = _io.BytesIO()
+                self._t0 = time.time()
+                self._sse_started = False
+                self.close_connection = False
+                self.seen_mid_stream = 0
+
+            def send_response(self, code, message=None):
+                pass
+
+            def send_header(self, keyword, value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        def sse_events_of(raw_bytes):
+            evs = []
+            for line in raw_bytes.decode('utf-8').splitlines():
+                if line.startswith('data: ') and line != 'data: [DONE]':
+                    evs.append(json.loads(line[6:]))
+            return evs
+
+        stream_steps = []
+
+        def fake_stream_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
+                            agent_mode='', custom='', system=None, salvage=None):
+            sent.append({'text': prompt, 'custom': custom, 'sid': session_id})
+            step = stream_steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            if on_delta and isinstance(step, list):
+                for ch in step:
+                    on_delta(ch)
+                hs_cur = getattr(fake_stream_ask, 'handler', None)
+                if hs_cur is not None:
+                    hs_cur.seen_mid_stream = len(hs_cur.wfile.getvalue())
+                return ''.join(step)
+            return step
+
+        _qp.ask_quick = fake_stream_ask
+        hs1 = FakeStreamHandler()
+        fake_stream_ask.handler = hs1
+        u_st = {'role': 'user', 'content': '流式测试'}
+        tc_full = call('read', {'filePath': 's.ts'})
+        stream_steps[:] = [['先看', '看 ', tc_full[:8], tc_full[8:]]]
+        hs1._chat_magpie({'model': 'quick-client', 'stream': True, 'messages': [sysm, u_st], 'tools': e2e_raw},
+                         '/v1/chat/completions', [sysm, u_st], e2e_tools, 'auto')
+        evs1 = sse_events_of(hs1.wfile.getvalue())
+        txt1 = ''.join((e['choices'][0].get('delta') or {}).get('content', '') for e in evs1)
+        tcs1 = [tc for e in evs1 for tc in ((e['choices'][0].get('delta') or {}).get('tool_calls') or [])]
+        check('magpie stream emits text before ask_quick finishes without leaking tool_call',
+              hs1.seen_mid_stream > 0 and txt1 == '先看看 ' and MG_OPEN_TAG not in txt1
+              and len(tcs1) == 1 and tcs1[0]['function']['name'] == 'read'
+              and evs1[-1]['choices'][0]['finish_reason'] == 'tool_calls')
+
+        # 复用 thread 未吐字前报错 -> 仍可安全切新 thread 重试
+        m_st = {'role': 'assistant', 'content': txt1, 'tool_calls': [
+            {'id': tcs1[0]['id'], 'type': 'function', 'function': tcs1[0]['function']}]}
+        hs2 = FakeStreamHandler()
+        fake_stream_ask.handler = hs2
+        sent.clear()
+        stream_steps[:] = [RuntimeError('WebSocket closed by peer'), ['重试', '成功']]
+        hist_st = [sysm, u_st, m_st, result(m_st, 0, 'ok')]
+        hs2._chat_magpie({'model': 'quick-client', 'stream': True, 'messages': hist_st, 'tools': e2e_raw},
+                         '/v1/chat/completions', hist_st, e2e_tools, 'auto')
+        evs2 = sse_events_of(hs2.wfile.getvalue())
+        txt2 = ''.join((e['choices'][0].get('delta') or {}).get('content', '') for e in evs2)
+        check('magpie stream retries on fresh thread when error occurs before any text is sent',
+              len(sent) == 2 and sent[1]['sid'] != sent[0]['sid'] and txt2 == '重试成功')
+
+        # 上游只回 text_complete（无 on_delta）时仍正常输出
+        hs3 = FakeStreamHandler()
+        fake_stream_ask.handler = hs3
+        stream_steps[:] = ['整段返回']
+        hs3._chat_magpie({'model': 'quick-client', 'stream': True, 'messages': [sysm, {'role': 'user', 'content': '非delta'}], 'tools': e2e_raw},
+                         '/v1/chat/completions', [sysm, {'role': 'user', 'content': '非delta'}], e2e_tools, 'auto')
+        evs3 = sse_events_of(hs3.wfile.getvalue())
+        txt3 = ''.join((e['choices'][0].get('delta') or {}).get('content', '') for e in evs3)
+        check('magpie stream handles text_complete-only upstream', txt3 == '整段返回')
     finally:
         for k, v in saved.items():
             setattr(_qp, k, v)
@@ -489,6 +574,210 @@ def selftest():
             _STATE.clear()
             _STATE.update(saved_state)
         _STORE_ON['v'] = True
+
+    # ---- _ws_xor 掩码加解密往返 ----
+    mask4 = b'\x12\x34\x56\x78'
+    for nlen in (0, 1, 3, 4, 5, 1025, 65536):
+        raw_b = bytes((i * 31) & 0xFF for i in range(nlen))
+        enc_b = _qp._ws_xor(raw_b, mask4)
+        check('_ws_xor roundtrip len=%d' % nlen,
+              len(enc_b) == nlen and _qp._ws_xor(enc_b, mask4) == raw_b)
+
+    # ---- qr_protocols 协议翻译（图片、工具调用、路径模型）----
+    import qr_protocols as _proto
+    ant_in = _proto.anthropic_to_openai({
+        'model': 'claude',
+        'stream': True,
+        'messages': [{
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': '看图'},
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}},
+                {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/x.png'}},
+            ],
+        }],
+    })
+    ant_parts = ant_in['messages'][0]['content']
+    check('anthropic preserves image parts',
+          isinstance(ant_parts, list) and len(ant_parts) == 3
+          and ant_parts[1]['image_url']['url'] == 'data:image/png;base64,AAAA'
+          and ant_parts[2]['image_url']['url'] == 'https://example.com/x.png')
+
+    gem_in = _proto.gemini_to_openai({
+        'systemInstruction': {'parts': [{'text': 'SYSTEM GEMINI'}]},
+        'contents': [{
+            'role': 'user',
+            'parts': [
+                {'text': '图在哪'},
+                {'inlineData': {'mimeType': 'image/jpeg', 'data': 'BBBB'}},
+                {'inline_data': {'mime_type': 'image/png', 'data': 'CCCC'}},
+            ],
+        }, {
+            'role': 'model',
+            'parts': [{'functionCall': {'name': 'read', 'args': {'filePath': 'a.py'}}}],
+        }, {
+            'role': 'user',
+            'parts': [{'functionResponse': {'name': 'read', 'response': {'ok': True}}}],
+        }],
+    })
+    check('gemini systemInstruction dict extracted',
+          gem_in['messages'][0] == {'role': 'system', 'content': 'SYSTEM GEMINI'})
+    check('gemini preserves inlineData and inline_data images',
+          isinstance(gem_in['messages'][1]['content'], list)
+          and len(gem_in['messages'][1]['content']) == 3)
+    check('gemini converts functionCall and functionResponse',
+          gem_in['messages'][2]['tool_calls'][0]['function']['name'] == 'read'
+          and gem_in['messages'][3]['role'] == 'tool')
+    check('gemini_model_from_path extracts model',
+          _proto.gemini_model_from_path('/v1beta/models/gemini-2.5-pro:streamGenerateContent') == 'gemini-2.5-pro')
+
+    resp_in = _proto.responses_to_openai({
+        'input': [
+            {'role': 'user', 'content': [
+                {'type': 'input_text', 'text': '看这张'},
+                {'type': 'input_image', 'image_url': 'https://example.com/r.png'},
+            ]},
+            {'type': 'function_call', 'call_id': 'fc_1', 'name': 'read', 'arguments': '{"filePath":"x.py"}'},
+            {'type': 'function_call_output', 'call_id': 'fc_1', 'output': 'done'},
+        ],
+    })
+    check('responses preserves input_image + function_call + output',
+          isinstance(resp_in['messages'][0]['content'], list)
+          and resp_in['messages'][1]['role'] == 'assistant'
+          and resp_in['messages'][1]['tool_calls'][0]['id'] == 'fc_1'
+          and resp_in['messages'][2] == {'role': 'tool', 'tool_call_id': 'fc_1', 'content': 'done'})
+
+    # ---- qr_agents.patch_jsonc 兼容尾逗号和 // 注释 ----
+    import qr_agents as _agents
+    jsonc_src = (
+        '{\n'
+        '  // "kilocode.apiBaseUrl": "http://commented-out/v1",\n'
+        '  "kilocode.apiProvider": "openai", // trailing comment\n'
+        '  "editor.tabSize": 2,\n'
+        '}\n'
+    )
+    patched = _agents.patch_jsonc(jsonc_src, {
+        'kilocode.apiProvider': 'openai',
+        'kilocode.apiBaseUrl': 'http://127.0.0.1:8767/v1',
+        'kilocode.apiModelId': 'smart',
+    })
+    stripped_lines = [_agents._split_line_comment(ln)[0] for ln in patched.splitlines()]
+    parsed_jsonc = json.loads('\n'.join(stripped_lines))
+    check('patch_jsonc keeps valid json + ignores commented key',
+          parsed_jsonc.get('kilocode.apiBaseUrl') == 'http://127.0.0.1:8767/v1'
+          and parsed_jsonc.get('kilocode.apiModelId') == 'smart'
+          and 'commented-out' in patched)
+
+    # ---- qr_providers 临时目录 save/load ----
+    import tempfile
+    import qr_providers as _prov
+    old_prov_file = _prov.FILE
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            _prov.FILE = os.path.join(td, 'providers.json')
+            with _prov._CACHE_LOCK:
+                _prov._CACHE['sig'] = None
+                _prov._CACHE['data'] = None
+            _prov.save({'default': 'ds', 'providers': [
+                {'id': 'ds', 'type': 'openai', 'base_url': 'https://api.deepseek.com/v1', 'key': 'sk-1'}
+            ]})
+            got_p, got_m = _prov.resolve('ds/deepseek-chat')
+            check('qr_providers save/load/resolve roundtrip',
+                  got_p is not None and got_p.get('key') == 'sk-1' and got_m == 'deepseek-chat')
+        finally:
+            _prov.FILE = old_prov_file
+            with _prov._CACHE_LOCK:
+                _prov._CACHE['sig'] = None
+                _prov._CACHE['data'] = None
+
+    # ---- 多协议内部直派（无 HTTP 环回，流式不再 JSONDecodeError）----
+    import io
+    saved_p = {k: getattr(_qp, k) for k in ('ask_quick', 'ask_serial', 'record_usage', 'log', '_direct_backend')}
+    saved_p_sessions = dict(MG_SESSIONS.map)
+    saved_p_state = dict(_STATE)
+    saved_p_store = _STORE_ON['v']
+    with _qp._RESP_CACHE_LOCK:
+        saved_resp_cache = dict(_qp._RESP_CACHE)
+        _qp._RESP_CACHE.clear()
+    MG_SESSIONS.map.clear()
+    _STORE_ON['v'] = False
+    proto_script = []
+
+    class FakeProtoHandler(Handler):
+        def __init__(self):
+            self.wfile = io.BytesIO()
+            self._t0 = time.time()
+            self._sse_started = False
+            self.close_connection = False
+
+        def send_response(self, code, message=None):
+            pass
+
+        def send_header(self, keyword, value):
+            pass
+
+        def end_headers(self):
+            pass
+
+    def fake_proto_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
+                       agent_mode='', custom='', system=None, salvage=None):
+        return proto_script.pop(0)
+
+    try:
+        _qp.ask_quick = fake_proto_ask
+        _qp.ask_serial = lambda fn, *a, **kw: fn(*a, **kw)
+        _qp.record_usage = lambda *a, **kw: None
+        _qp.log = lambda *a, **kw: None
+        _qp._direct_backend = lambda: False
+
+        proto_script[:] = ['Anthropic OK']
+        ha = FakeProtoHandler()
+        ha._anthropic({'model': 'claude-3', 'stream': True,
+                       'messages': [{'role': 'user', 'content': 'hi'}]})
+        ant_sse = ha.wfile.getvalue().decode('utf-8')
+        check('anthropic stream emits event lines without loopback error',
+              'event: message_start\n' in ant_sse and 'Anthropic OK' in ant_sse and 'event: message_stop\n' in ant_sse)
+
+        proto_script[:] = [MG_OPEN_TAG + '{"name":"read","arguments":{"filePath":"a.py"}}' + MG_CLOSE_TAG,
+                           'Responses Followup OK']
+        hr1 = FakeProtoHandler()
+        hr1._responses({
+            'model': 'gpt-4.1',
+            'stream': True,
+            'tools': [{'type': 'function', 'name': 'read', 'parameters': {'type': 'object', 'properties': {'filePath': {'type': 'string'}}}}],
+            'input': [{'role': 'user', 'content': 'read a.py'}],
+        })
+        r1_sse = hr1.wfile.getvalue().decode('utf-8')
+        resp_id = ''
+        for line in r1_sse.splitlines():
+            if line.startswith('data: '):
+                ev = json.loads(line[6:])
+                if ev.get('type') == 'response.completed':
+                    resp_id = ev['response']['id']
+        with _qp._RESP_CACHE_LOCK:
+            cached_hist = _qp._RESP_CACHE.get(resp_id) or []
+        check('responses stream works and caches tool_calls for previous_response_id',
+              bool(resp_id) and any(m.get('role') == 'assistant' and m.get('tool_calls') for m in cached_hist))
+
+        proto_script[:] = ['Gemini OK']
+        hg = FakeProtoHandler()
+        hg._gemini({'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}]},
+                   '/v1beta/models/gemini-2.5-flash:streamGenerateContent')
+        gem_sse = hg.wfile.getvalue().decode('utf-8')
+        check('gemini streamGenerateContent returns model output',
+              'Gemini OK' in gem_sse and 'data: {' in gem_sse)
+    finally:
+        for k, v in saved_p.items():
+            setattr(_qp, k, v)
+        MG_SESSIONS.map.clear()
+        MG_SESSIONS.map.update(saved_p_sessions)
+        with _STATE_LOCK:
+            _STATE.clear()
+            _STATE.update(saved_p_state)
+        with _qp._RESP_CACHE_LOCK:
+            _qp._RESP_CACHE.clear()
+            _qp._RESP_CACHE.update(saved_resp_cache)
+        _STORE_ON['v'] = saved_p_store
 
     cfg_ok = True
     try:

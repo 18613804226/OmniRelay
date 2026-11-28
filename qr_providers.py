@@ -7,47 +7,76 @@
 请求里的 model 写成 provider/model 时按前缀选；否则用 default。
 """
 
+import copy
 import json
 import os
 import sys
 import tempfile
+import threading
 
 try:
     import qr_common
     BASE = qr_common.BASE
     FILE = qr_common.state_path('quick-providers.json')
 except Exception:
+    qr_common = None
     BASE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
             else os.path.dirname(os.path.abspath(__file__)))
     FILE = os.path.join(BASE, 'quick-providers.json')
 DEFAULT = {'default': 'quick',
            'providers': [{'id': 'quick', 'type': 'quick', 'label': 'Quick 桌面端'}]}
 
+_CACHE_LOCK = threading.Lock()
+_CACHE = {'path': '', 'sig': None, 'data': None}
+
 
 def load():
-    try:
-        with open(FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get('providers'), list):
-            data.setdefault('default', 'quick')
-            return data
-    except Exception:
-        pass
-    return json.loads(json.dumps(DEFAULT))
+    with _CACHE_LOCK:
+        try:
+            st = os.stat(FILE)
+            sig = (st.st_mtime_ns, st.st_size)
+            if _CACHE['path'] == FILE and _CACHE['sig'] == sig and _CACHE['data'] is not None:
+                return copy.deepcopy(_CACHE['data'])
+        except Exception:
+            sig = None
+        try:
+            with open(FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('providers'), list):
+                data.setdefault('default', 'quick')
+                _CACHE['path'] = FILE
+                _CACHE['sig'] = sig
+                _CACHE['data'] = copy.deepcopy(data)
+                return data
+        except Exception:
+            pass
+        _CACHE['path'] = FILE
+        _CACHE['sig'] = None
+        _CACHE['data'] = None
+    return copy.deepcopy(DEFAULT)
 
 
 def save(data):
-    fd, tmp = tempfile.mkstemp(dir=BASE, suffix='.tmp')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, FILE)
-    except Exception:
+    parent = os.path.dirname(os.path.abspath(FILE))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if qr_common is not None and hasattr(qr_common, 'atomic_write_json'):
+        qr_common.atomic_write_json(FILE, data, indent=1)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=parent or BASE, suffix='.tmp')
         try:
-            os.unlink(tmp)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, FILE)
         except Exception:
-            pass
-        raise
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            raise
+    with _CACHE_LOCK:
+        _CACHE['sig'] = None
+        _CACHE['data'] = None
 
 
 def resolve(model):

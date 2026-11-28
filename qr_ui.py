@@ -17,6 +17,7 @@ import urllib.request
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import qr_common
 import qr_icons
@@ -123,6 +124,9 @@ class State:
         self.proc = None
         self.lock = threading.Lock()
         self.lines = deque(maxlen=3000)
+        self.log_seq = 0
+        self.log_gen = 0
+        self._req_cache = {'sig': None, 'rows': []}
         self.cfg = dict(DEFAULTS)
         self.load()
 
@@ -158,7 +162,28 @@ class State:
 
     def log(self, text):
         with self.lock:
-            self.lines.append(text)
+            self.log_seq += 1
+            self.lines.append((self.log_seq, text))
+
+    def log_slice(self, since=None, gen=None):
+        with self.lock:
+            cur_seq = self.log_seq
+            cur_gen = self.log_gen
+            if since is None:
+                return {'text': ''.join(t for _, t in self.lines), 'seq': cur_seq, 'gen': cur_gen}
+            first_seq = self.lines[0][0] if self.lines else cur_seq + 1
+            reset = (gen != cur_gen) or (since > cur_seq) or (bool(self.lines) and since < first_seq - 1)
+            if reset:
+                chunks = [t for _, t in self.lines]
+            else:
+                chunks = [t for s, t in self.lines if s > since]
+            return {'seq': cur_seq, 'gen': cur_gen, 'reset': reset, 'chunks': chunks}
+
+    def clear_log(self):
+        with self.lock:
+            self.lines.clear()
+            self.log_gen += 1
+            self.log_seq = 0
 
     def _ws_port(self):
         try:
@@ -270,22 +295,51 @@ class State:
             return bool(self.proc and self.proc.poll() is None)
 
     def requests(self, n=50):
+        try:
+            st = os.stat(REQUESTS_FILE)
+            sig = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return []
+        with self.lock:
+            if self._req_cache['sig'] == sig:
+                return self._req_cache['rows'][-max(1, n):]
         rows = []
         try:
             with open(REQUESTS_FILE, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            rows.append(json.loads(line))
-                        except Exception:
-                            pass
+                tail = deque(f, maxlen=500)
+            for line in tail:
+                line = line.strip()
+                if line:
+                    try:
+                        rows.append(json.loads(line))
+                    except Exception:
+                        pass
         except Exception:
             pass
+        with self.lock:
+            self._req_cache = {'sig': sig, 'rows': rows}
         return rows[-max(1, n):]
 
     def providers(self):
         return qr_providers.load()
+
+    def providers_public(self):
+        data = qr_providers.load()
+        out = dict(data)
+        masked = []
+        for p in data.get('providers') or []:
+            item = dict(p)
+            has_key = bool(item.get('key'))
+            if 'key' in item:
+                item['key'] = ''
+            if isinstance(item.get('accounts'), list):
+                accs = item['accounts']
+                has_key = has_key or any(bool((a or {}).get('key')) for a in accs)
+                item['accounts'] = [{'has_key': bool((a or {}).get('key'))} for a in accs]
+            item['has_key'] = has_key
+            masked.append(item)
+        out['providers'] = masked
+        return out
 
     def add_provider(self, p):
         pid = str(p.get('id') or '').strip()
@@ -641,9 +695,9 @@ const UNITS = {QUICK_WS_TIMEOUT:'ms', QUICK_MAX_BYTES:'字节', QUICK_HIST_CHARS
 const BASE_KEYS = ['QUICK_WS_PORT','QUICK_AGENT_MODE'];
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
-let cfg = {}, logLen = 0, autoScroll = true, running = false, busy = false;
+let cfg = {}, logSeq = 0, logGen = -1, autoScroll = true, running = false, busy = false;
 
-function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(v){v=Number(v)||0; if(v<1024) return v+' B'; if(v<1048576) return (v/1024).toFixed(1)+' KB'; return (v/1048576).toFixed(2)+' MB';}
 function fmtTime(ts){return new Date((ts||0)*1000).toTimeString().slice(0,5);}
 function conv(k,v){
@@ -720,7 +774,22 @@ function renderLog(text){
   el.innerHTML = lines.map(fmtLine).join('\n');
   $('#ph').style.display = lines.length ? 'none' : 'block';
   if(autoScroll && atEnd) el.scrollTop = el.scrollHeight;
-  logLen = text.length;
+}
+let logTail = '';
+function appendLogChunks(chunks){
+  if(!chunks || !chunks.length) return;
+  const el = $('#log');
+  const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+  const combined = logTail + chunks.join('');
+  const parts = combined.split('\n');
+  logTail = parts.pop();
+  if(parts.length){
+    const html = parts.map(fmtLine).join('\n') + '\n';
+    el.insertAdjacentHTML('beforeend', html);
+    while(el.childNodes.length > 6000) el.removeChild(el.firstChild);
+    $('#ph').style.display = 'none';
+  }
+  if(autoScroll && atEnd) el.scrollTop = el.scrollHeight;
 }
 
 async function api(path, body){
@@ -743,7 +812,7 @@ function renderProviders(){
     const builtin = p.type === 'quick';
     const models = (p.models || []).length;
     const status = builtin ? '内置 Quick 桌面端'
-      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + ((p.key || p.accounts) ? '已配置 key' : '未设置 key'));
+      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + ((p.has_key || p.key || (p.accounts && p.accounts.length)) ? '已配置 key' : '未设置 key'));
     return `<div class="listrow">
       <div class="ico" style="background:${builtin?'linear-gradient(135deg,#4f7cff,#8a5cf6)':'linear-gradient(135deg,#1f9d55,#5bd08a)'}">${esc(String(p.id||'?')[0].toUpperCase())}</div>
       <div class="meta"><div class="name">${esc(p.id)}</div><div class="sub">${esc(status)}</div></div>
@@ -751,14 +820,14 @@ function renderProviders(){
       ${builtin?'':`<label class="switch"><input type="checkbox" data-tog="${esc(p.id)}" ${p.enabled!==false?'checked':''}><span class="track"></span></label>`}
       <button class="chev" data-exp="${esc(p.id)}">›</button>
     </div>
-    <div class="provdetail" id="pd_${esc(p.id)}" hidden>
+    <div class="provdetail" hidden>
       base_url：<code>${esc(p.base_url || '-')}</code><br>
       模型：<code>${esc((p.models || []).join(', ') || '未填（请求时用 id/模型名）')}</code>
       ${builtin?'':`<br><button style="margin-top:8px" data-del="${esc(p.id)}">删除供应商</button>`}
     </div>`;
   }).join('') || '<div class="hint">没有匹配的供应商。</div>';
   $$('#providers [data-exp]').forEach(b => b.onclick = () => {
-    const d = $('#pd_' + b.dataset.exp); if(d) d.hidden = !d.hidden;
+    const d = b.closest('.listrow').nextElementSibling; if(d) d.hidden = !d.hidden;
   });
   $$('#providers [data-tog]').forEach(i => i.onchange = async () => {
     await api('/api/providers/toggle', {id: i.dataset.tog, enabled: i.checked});
@@ -829,9 +898,15 @@ async function refresh(){
     }catch(e){}
   }catch(e){}
   try{
-    const l = await api('/api/log');
-    if(l.text && l.text.length !== logLen) renderLog(l.text);
-    else if(!l.text && logLen) renderLog('');
+    const l = await api('/api/log?since=' + logSeq + '&gen=' + logGen);
+    if(l.reset){
+      logTail = '';
+      renderLog((l.chunks || []).join(''));
+    }else if(l.chunks && l.chunks.length){
+      appendLogChunks(l.chunks);
+    }
+    if(typeof l.seq === 'number') logSeq = l.seq;
+    if(typeof l.gen === 'number') logGen = l.gen;
   }catch(e){}
   setTimeout(refresh, 1000);
 }
@@ -891,7 +966,7 @@ $('#btnProbe').onclick = async () => {
     if(await askConfirm('真实提问会消耗额度', '这会向 Quick 发送一条真实消息并消耗少量额度，仅用于验证整条链路是否正常。', '确定提问'))
     api('/api/probe', {flag:'--probe'});
 };
-$('#btnClear').onclick = () => api('/api/clearlog', {}).then(() => renderLog(''));
+$('#btnClear').onclick = () => api('/api/clearlog', {}).then(() => { logSeq = 0; logGen += 1; logTail = ''; renderLog(''); });
 $('#btnCopy').onclick = () => navigator.clipboard.writeText($('#log').innerText);
 $('#btnCopyUrl').onclick = () => navigator.clipboard.writeText($('#baseurl').textContent);
 $('#autoScroll').onchange = e => autoScroll = e.target.checked;
@@ -981,16 +1056,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _local_ok(self, check_origin=False):
+        host = (self.headers.get('Host') or '').strip().lower()
+        if host and not (host.startswith('127.0.0.1:') or host.startswith('localhost:')
+                         or host in ('127.0.0.1', 'localhost')):
+            return False
+        if check_origin:
+            origin = (self.headers.get('Origin') or '').strip().lower()
+            if origin and not (origin.startswith('http://127.0.0.1:')
+                               or origin.startswith('http://localhost:')
+                               or origin in ('http://127.0.0.1', 'http://localhost')):
+                return False
+        return True
+
     def do_GET(self):
-        if self.path in ('/', '/index.html'):
+        if not self._local_ok():
+            return self._send({'error': 'forbidden'}, 403)
+        u = urlsplit(self.path)
+        path = u.path
+        if path in ('/', '/index.html'):
             return self._html()
-        if self.path in ('/favicon.ico', '/icon-192.png', '/icon-512.png'):
+        if path in ('/favicon.ico', '/icon-192.png', '/icon-512.png'):
             import base64
-            if self.path == '/favicon.ico':
+            if path == '/favicon.ico':
                 ctype, body = 'image/x-icon', base64.b64decode(ICO_B64)
             else:
                 ctype = 'image/png'
-                body = base64.b64decode(PNG192 if self.path == '/icon-192.png' else PNG512)
+                body = base64.b64decode(PNG192 if path == '/icon-192.png' else PNG512)
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
@@ -1001,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
-        if self.path == '/sw.js':
+        if path == '/sw.js':
             body = (b"self.addEventListener('install',e=>self.skipWaiting());"
                     b"self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));"
                     b"self.addEventListener('fetch',e=>{});")
@@ -1015,7 +1107,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
-        if self.path == '/manifest.json':
+        if path == '/manifest.json':
             return self._send({
                 'id': '/', 'name': 'quickrelay', 'short_name': 'quickrelay',
                 'start_url': '/', 'scope': '/', 'display': 'standalone',
@@ -1025,30 +1117,42 @@ class Handler(BaseHTTPRequestHandler):
                     {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png',
                      'purpose': 'any'},
                 ]})
-        if self.path == '/api/config':
+        if path == '/api/config':
             return self._send(STATE.cfg)
-        if self.path == '/api/stats':
+        if path == '/api/stats':
             return self._send(STATE.stats())
-        if self.path == '/api/providers':
-            return self._send(STATE.providers())
-        if self.path == '/api/version':
+        if path == '/api/providers':
+            return self._send(STATE.providers_public())
+        if path == '/api/version':
             return self._send({'version': VERSION, 'pid': os.getpid()})
-        if self.path == '/api/running':
+        if path == '/api/running':
             with STATE.lock:
                 proc = STATE.proc
             run = bool(proc and proc.poll() is None)
+            port = STATE._ws_port()
             return self._send({'running': run, 'pid': (proc.pid if run else 0),
-                               'port_busy': STATE._port_busy(STATE._ws_port()),
-                               'port': STATE._ws_port(), 'version': VERSION})
-        if self.path == '/api/log':
-            with STATE.lock:
-                text = ''.join(STATE.lines)
-            return self._send({'text': text})
-        if self.path == '/api/requests':
+                               'port_busy': True if run else STATE._port_busy(port),
+                               'port': port, 'version': VERSION})
+        if path == '/api/log':
+            qs = parse_qs(u.query)
+            if 'since' in qs:
+                try:
+                    since = int(qs['since'][0])
+                except Exception:
+                    since = 0
+                try:
+                    gen = int(qs['gen'][0]) if 'gen' in qs else None
+                except Exception:
+                    gen = None
+                return self._send(STATE.log_slice(since=since, gen=gen))
+            return self._send(STATE.log_slice())
+        if path == '/api/requests':
             return self._send({'requests': STATE.requests(50)})
         return self._send({'error': 'not found'}, 404)
 
     def do_POST(self):
+        if not self._local_ok(check_origin=True):
+            return self._send({'error': 'forbidden'}, 403)
         if self.path == '/api/config':
             STATE.save(self._body())
             return self._send({'ok': True})
@@ -1071,8 +1175,7 @@ class Handler(BaseHTTPRequestHandler):
             flag = str(self._body().get('flag') or '--selftest')
             return self._send({'ok': STATE.spawn([flag], 'probe')})
         if self.path == '/api/clearlog':
-            with STATE.lock:
-                STATE.lines.clear()
+            STATE.clear_log()
             return self._send({'ok': True})
         if self.path == '/api/providers':
             try:
