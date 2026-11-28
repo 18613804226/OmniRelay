@@ -50,6 +50,8 @@ from qr_workspace import (_COMP_CACHE, _COMP_LOCK, _comp_cache_load,
 # 累计用量：界面/客户端通过 GET /v1/stats 读取，同时落盘 quick-stats.json。
 STATS = {'requests': 0, 'prompt_chars': 0, 'answer_chars': 0,
          'prompt_tokens': 0, 'completion_tokens': 0,
+         'cache_read_tokens': 0, 'cache_write_tokens': 0,
+         'resolved_model': '',
          'last_model': '', 'last_mode': '', 'last_at': 0,
          'context_window': 0, 'threads': 0, 'sent_bytes': 0}
 _RESP_CACHE = {}
@@ -96,10 +98,18 @@ def _usage_pair(prompt_chars, answer_chars, usage=None):
 def record_usage(prompt_chars, answer_chars, model='', mode='', path='', status=200,
                  duration_ms=0, usage=None):
     p, c = _usage_pair(prompt_chars, answer_chars, usage=usage)
+    raw_u = _turn_usage() if usage is None else usage
+    if isinstance(raw_u, dict):
+        resolved = str(raw_u.get('resolved_model_id') or raw_u.get('served_model_id') or '')
+        cache_read = int(raw_u.get('cache_read_tokens') or 0)
+        cache_write = int(raw_u.get('cache_write_tokens') or 0)
+    else:
+        resolved, cache_read, cache_write = '', 0, 0
     rec = {'ts': int(time.time()), 'path': path, 'status': int(status or 0),
-           'model': str(model or ''), 'mode': str(mode or ''),
+           'model': str(model or ''), 'resolved_model': resolved, 'mode': str(mode or ''),
            'prompt_chars': int(prompt_chars or 0), 'answer_chars': int(answer_chars or 0),
            'prompt_tokens': p, 'completion_tokens': c,
+           'cache_read_tokens': cache_read, 'cache_write_tokens': cache_write,
            'duration_ms': int(duration_ms or 0)}
     with _STATS_LOCK:
         _req_ring_load()
@@ -109,6 +119,10 @@ def record_usage(prompt_chars, answer_chars, model='', mode='', path='', status=
         STATS['answer_chars'] += int(answer_chars or 0)
         STATS['prompt_tokens'] += p
         STATS['completion_tokens'] += c
+        STATS['cache_read_tokens'] += cache_read
+        STATS['cache_write_tokens'] += cache_write
+        if resolved:
+            STATS['resolved_model'] = resolved
         STATS['last_model'] = str(model or '')
         STATS['last_mode'] = str(mode or '')
         STATS['last_at'] = int(time.time())
@@ -277,15 +291,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(('data: ' + jdump(obj) + '\n\n').encode('utf-8'))
             self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            self._client_gone = True
+            return False
         except Exception:
-            pass
+            return False
 
     def _sse_event(self, event_name, obj):
         try:
             self.wfile.write(('event: %s\ndata: %s\n\n' % (event_name, jdump(obj))).encode('utf-8'))
             self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            self._client_gone = True
+            return False
         except Exception:
-            pass
+            return False
 
     def _sse_note(self, text):
         """压缩上下文要花几十秒，先开流吐一句状态，别让客户端干等到超时。"""
@@ -361,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
         # keep-alive reuses this handler instance, so never inherit a previous
         # request's "SSE already started" flag
         self._sse_started = False
+        self._client_gone = False
         path = urlsplit(self.path).path
         try:
             payload = json.loads(self._body() or '{}')
@@ -382,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 通用适配：别的客户端路径也收，能解析就服务，认不出就留证。
                 log('generic adapter: POST %s' % path)
             self._chat(payload, path)
+        except ClientDisconnected:
+            log('client disconnected; request aborted')
         except Exception as e:
             log('error ' + str(e))
             self._json(500, {'error': {'message': str(e), 'type': 'quick_ws_error'}})
@@ -761,20 +786,24 @@ class Handler(BaseHTTPRequestHandler):
 
             def on_delta(delta):
                 sent['v'] = True
-                self._sse({
+                ok = self._sse({
                     'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': delta},
                                  'finish_reason': None}],
                 })
+                if ok is False or getattr(self, '_client_gone', False):
+                    raise ClientDisconnected('client closed stream')
 
             def on_reasoning(delta):
                 if not delta:
                     return
-                self._sse({
+                ok = self._sse({
                     'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'reasoning_content': delta},
                                  'finish_reason': None}],
                 })
+                if ok is False or getattr(self, '_client_gone', False):
+                    raise ClientDisconnected('client closed stream')
 
             _turn_reset()
             if reasoning_on:
@@ -1086,6 +1115,8 @@ class Handler(BaseHTTPRequestHandler):
                         self._sse_start()
                     role_chunk()
                     chunk({'content': vis})
+                    if getattr(self, '_client_gone', False):
+                        raise ClientDisconnected('client closed stream')
                     state_text += vis
                     live['sent_text'] = True
                     live['sent_any'] = True
@@ -1099,6 +1130,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse_start()
             role_chunk()
             chunk({'reasoning_content': d})
+            if getattr(self, '_client_gone', False):
+                raise ClientDisconnected('client closed stream')
             live['sent_any'] = True
 
         def run_turn():
@@ -1121,6 +1154,10 @@ class Handler(BaseHTTPRequestHandler):
             answer = run_turn()
             if reused and not answer.strip() and not salvage['calls'] and not _turn_blocked():
                 raise _MgThreadDead('empty answer')
+        except ClientDisconnected:
+            if not live['sent_any']:
+                restore_taken()
+            raise
         except Exception as e:
             if not reused or _mg_no_fresh_retry(e) or live['sent_any']:
                 # 这一轮没成：把取走的会话项放回去，否则一次 5xx 就把整段对话的 thread 丢了

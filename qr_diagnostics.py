@@ -605,6 +605,135 @@ def selftest():
         finally:
             if old_am is not None:
                 os.environ['QUICK_AGENT_MODE'] = old_am
+
+        # ---- 客户端断开联动 stop_generation ----
+        class BrokenWFile:
+            def write(self, _data):
+                raise BrokenPipeError('client closed')
+
+            def flush(self):
+                pass
+
+        class BrokenStreamHandler(Handler):
+            def __init__(self):
+                self.wfile = BrokenWFile()
+                self._t0 = time.time()
+                self._sse_started = False
+                self._client_gone = False
+                self.close_connection = False
+
+            def send_response(self, code, message=None):
+                pass
+
+            def send_header(self, keyword, value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        hb = BrokenStreamHandler()
+        disc_calls = [0]
+
+        def fake_disc_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
+                          agent_mode='', custom='', system=None, salvage=None):
+            disc_calls[0] += 1
+            on_delta('这句发不出去')
+            return '这句发不出去'
+
+        _qp.ask_quick = fake_disc_ask
+        got_disc = False
+        try:
+            hb._chat_magpie({'model': 'quick-client', 'stream': True,
+                              'messages': [sysm, {'role': 'user', 'content': '断连测试'}], 'tools': e2e_raw},
+                             '/v1/chat/completions', [sysm, {'role': 'user', 'content': '断连测试'}],
+                             e2e_tools, 'auto')
+        except _qp.ClientDisconnected:
+            got_disc = True
+        check('client disconnect raises ClientDisconnected without retrying',
+              got_disc and disc_calls[0] == 1)
+
+        import qr_ws as _qws
+        stopped = []
+
+        class MockWS:
+            def __init__(self):
+                self.sock = None
+
+            def connect(self):
+                pass
+
+            def send(self, _data, opcode=2):
+                pass
+
+            def recv_message(self):
+                return encode_input({'type': 'text_delta', 'payload': {'delta': 'hi'}}).encode('utf-8')
+
+            def close(self):
+                pass
+
+        # 用 fake WS 验证 ask_quick 收到 ClientDisconnected 时会发 stop_generation
+        _qws_saved = (_qws.WSClient, _qws.get_config_async, _qws._stop_turn, _qws._warm_take, _qws._warm_put, _qws._warm_drop)
+        try:
+            class FakeWS(MockWS):
+                def __init__(self, url, timeout_s):
+                    super().__init__()
+                    self._frames = [
+                        b'{"payload":"' + base64.b64encode(b'{"type":"session_established","payload":{}}') + b'"}',
+                        b'{"payload":"' + base64.b64encode(b'{"type":"text_delta","payload":{"delta":"hi"}}') + b'"}',
+                    ]
+
+                def recv_message(self):
+                    return self._frames.pop(0)
+
+            _qws.WSClient = FakeWS
+            _qws.get_config_async = lambda sid=None: {'url': 'wss://h/s?token=t', 'jwt': '', 'token': 't', 'tenant': 'https://h'}
+            _qws._stop_turn = lambda ws, sid: stopped.append(sid)
+            _qws._warm_take = lambda cfg, sid: None
+            _qws._warm_put = lambda cfg, sid, ws: None
+            _qws._warm_drop = lambda sid=None: None
+
+            def abort_on_delta(_d):
+                raise _qws.ClientDisconnected('bye')
+
+            ask_disc = False
+            try:
+                _qws.ask_quick('hello', on_delta=abort_on_delta, session_id='sid-abort-1')
+            except _qws.ClientDisconnected:
+                ask_disc = True
+            check('ask_quick sends stop_generation on ClientDisconnected',
+                  ask_disc and stopped == ['sid-abort-1'])
+        finally:
+            (_qws.WSClient, _qws.get_config_async, _qws._stop_turn,
+             _qws._warm_take, _qws._warm_put, _qws._warm_drop) = _qws_saved
+
+        # ---- resolved_model 与 cache_read/write_tokens 统计 ----
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            saved_st = (_qp.STATS_FILE, _qp.REQUEST_LOG, dict(_qp.STATS), list(_qp._REQ_RING), _qp._REQ_LOADED['v'], _qp.record_usage)
+            try:
+                _qp.STATS_FILE = os.path.join(td, 'stats.json')
+                _qp.REQUEST_LOG = os.path.join(td, 'req.jsonl')
+                _qp._REQ_RING.clear()
+                _qp._REQ_LOADED['v'] = True
+                # 临时恢复真实 record_usage 来测试
+                import importlib
+                orig_ru = saved.get('record_usage') or _qp.record_usage
+                orig_ru(120, 30, 'smart', 'delta', '/v1/chat/completions', 200, 500,
+                        usage={'resolved_model_id': 'us.anthropic.claude-sonnet-5',
+                               'cache_read_tokens': 80000, 'cache_write_tokens': 20000})
+                check('record_usage tracks resolved_model and cache tokens',
+                      _qp.STATS['resolved_model'] == 'us.anthropic.claude-sonnet-5'
+                      and _qp.STATS['cache_read_tokens'] >= 80000
+                      and _qp._REQ_RING[-1]['cache_read_tokens'] == 80000
+                      and _qp._REQ_RING[-1]['resolved_model'] == 'us.anthropic.claude-sonnet-5')
+            finally:
+                _qp.STATS_FILE, _qp.REQUEST_LOG = saved_st[0], saved_st[1]
+                _qp.STATS.clear()
+                _qp.STATS.update(saved_st[2])
+                _qp._REQ_RING.clear()
+                _qp._REQ_RING.extend(saved_st[3])
+                _qp._REQ_LOADED['v'] = saved_st[4]
+                _qp.record_usage = saved_st[5]
     finally:
         for k, v in saved.items():
             setattr(_qp, k, v)

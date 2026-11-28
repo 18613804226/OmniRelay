@@ -299,6 +299,10 @@ LAST_BLOCKED = {'v': False}
 # 一次独立的 WS 连接；令牌失效时它们会一个接一个地 401（真机日志里 21 次），
 # 每轮白等两分钟才报错。这里记一下，冷静期内直接失败，不再逐个重试。
 AUTH_FAIL = {'until': 0.0, 'why': ''}
+
+
+class ClientDisconnected(Exception):
+    """下游 HTTP 客户端提前断开连接，需要立刻停止服务端生成。"""
 # Quick 每轮都会推一条 turn_usage，里面是真的 token 计数——这是唯一能反推
 # 服务端上下文的硬数据，所以留着给 /v1/models、usage 和 --ctxprobe 用。
 LAST_USAGE = {}
@@ -680,6 +684,10 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
                 log('finish len=%d' % len(answer))
                 ok = True
                 break
+    except ClientDisconnected:
+        log('client disconnected; sending stop_generation')
+        _stop_turn(ws, sid)
+        raise
     finally:
         if ok:
             _warm_put(cfg, sid, ws)

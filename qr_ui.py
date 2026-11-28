@@ -43,6 +43,7 @@ TOGGLES = [
     ('QUICK_DELTA', '增量发送', '每轮只发新增', True),
     ('QUICK_AUTO_TOKEN', '自动凭据', '凭据管理器读令牌', True),
     ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手', False),
+    ('QUICK_REASONING', '转发思考过程', '流式输出 reasoning_content', True),
     ('QUICK_DIRECT_CHAT', '直聊模式', '关闭才看得到截图附件（开启更简短）', False),
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
@@ -648,7 +649,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
     <div class="panel">
       <h2>请求历史</h2>
       <table class="req" id="reqtable">
-        <thead><tr><th>时间</th><th>模型</th><th>模式</th><th>输入</th><th>输出</th><th>耗时</th><th>状态</th></tr></thead>
+        <thead><tr><th>时间</th><th>模型</th><th>模式</th><th>输入</th><th>输出</th><th>缓存</th><th>耗时</th><th>状态</th></tr></thead>
         <tbody></tbody>
       </table>
       <div class="hint" id="reqEmpty">暂无请求。</div>
@@ -700,6 +701,8 @@ let cfg = {}, logSeq = 0, logGen = -1, autoScroll = true, running = false, busy 
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(v){v=Number(v)||0; if(v<1024) return v+' B'; if(v<1048576) return (v/1024).toFixed(1)+' KB'; return (v/1048576).toFixed(2)+' MB';}
 function fmtTime(ts){return new Date((ts||0)*1000).toTimeString().slice(0,5);}
+function shortModel(m){return String(m||'').replace(/^(?:us|eu|global)\.(?:anthropic|amazon)\./i,'').replace(/^anthropic\./i,'');}
+function cachePct(r,w){r=Number(r)||0; w=Number(w)||0; const t=r+w; return t>0?Math.round((r*100)/t)+'%':'';}
 function conv(k,v){
   if(k==='QUICK_WS_TIMEOUT'){const n=Number(v); return n>=1000?'≈ '+(n/1000).toFixed(n%1000?1:0)+' 秒':'';}
   if(k==='QUICK_MAX_BYTES'){const n=Number(v); return n>=1024?'≈ '+(n/1024).toFixed(1)+' KB':'';}
@@ -863,10 +866,15 @@ updProvBtn();
 async function loadRequests(){
   const d = await api('/api/requests');
   const rows = (d.requests||[]).slice().reverse();
-  $('#reqtable tbody').innerHTML = rows.map(x => `<tr>
-    <td class="muted">${fmtTime(x.ts)}</td><td>${esc(x.model||'')}</td><td>${esc(x.mode||'')}</td>
-    <td>${x.prompt_tokens||0}</td><td>${x.completion_tokens||0}</td>
-    <td>${((x.duration_ms||0)/1000).toFixed(1)}s</td><td>${x.status||''}</td></tr>`).join('');
+  $('#reqtable tbody').innerHTML = rows.map(x => {
+    const shown = shortModel(x.resolved_model || x.model || '');
+    const tip = x.resolved_model && x.resolved_model !== x.model ? ` title="${esc(x.resolved_model)}"` : '';
+    const pct = cachePct(x.cache_read_tokens, x.cache_write_tokens);
+    return `<tr>
+      <td class="muted">${fmtTime(x.ts)}</td><td${tip}>${esc(shown)}</td><td>${esc(x.mode||'')}</td>
+      <td>${x.prompt_tokens||0}</td><td>${x.completion_tokens||0}</td><td class="muted">${pct||'-'}</td>
+      <td>${((x.duration_ms||0)/1000).toFixed(1)}s</td><td>${x.status||''}</td></tr>`;
+  }).join('');
   $('#reqEmpty').style.display = rows.length ? 'none' : 'block';
 }
 
@@ -885,7 +893,10 @@ async function refresh(){
     $('#status').textContent = running ? ('运行中 · pid ' + (r.pid||'')) : '未启动';
     $('#dot').classList.toggle('on', running);
     $('#cards').classList.toggle('off', !running);
-    $('#ovSub').textContent = '本地 OpenAI 兼容中继 · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1') : '未启动');
+    const rm = s.resolved_model ? (' · 模型 ' + shortModel(s.resolved_model)) : '';
+    const cp = cachePct(s.cache_read_tokens, s.cache_write_tokens);
+    const ch = cp ? (' · 缓存命中 ' + cp) : '';
+    $('#ovSub').textContent = '本地 OpenAI 兼容中继 · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
     $('#ovBadge').textContent = running ? '在线' : '离线';
     $('#ovBadge').classList.toggle('ok', running);
     $('#srvPid').textContent = running ? String(r.pid || '-') : '-';
@@ -893,8 +904,11 @@ async function refresh(){
     if(!busy) $$('.js-toggle').forEach(b => { b.textContent = running ? '停止' : '启动中继'; b.classList.toggle('danger', running); b.classList.toggle('primary', !running); });
     try{
       const rq = await api('/api/requests');
-      $('#reqlist').innerHTML = (rq.requests||[]).slice(-5).reverse().map(x =>
-        `<div>${fmtTime(x.ts)} ${esc(x.model||'')} ↑${x.prompt_tokens||0} ↓${x.completion_tokens||0} ${((x.duration_ms||0)/1000).toFixed(1)}s</div>`).join('');
+      $('#reqlist').innerHTML = (rq.requests||[]).slice(-5).reverse().map(x => {
+        const m = shortModel(x.resolved_model || x.model || '');
+        const pct = cachePct(x.cache_read_tokens, x.cache_write_tokens);
+        return `<div>${fmtTime(x.ts)} ${esc(m)} ↑${x.prompt_tokens||0} ↓${x.completion_tokens||0}${pct?' 缓存'+pct:''} ${((x.duration_ms||0)/1000).toFixed(1)}s</div>`;
+      }).join('');
     }catch(e){}
   }catch(e){}
   try{
