@@ -17,7 +17,7 @@ import uuid
 from urllib.parse import quote, unquote, urlsplit
 
 from qr_common import (AUTH_FILE, BASE, CAPTURE, NEW_SESSION_EACH,
-                       active_sid, log)
+                       active_sid, log, state_path)
 from qr_common import _opener  # noqa: F401
 
 
@@ -403,7 +403,7 @@ def _cred_groups(keep_prefix=True):
 # refresh_token（本次实测还剩 89 天），所以令牌可以自己续：先读现成的，快过期
 # 了才去 OIDC 端点换一张新的。
 
-TOKEN_CACHE = os.path.join(BASE, 'quick-token.json')
+TOKEN_CACHE = state_path('quick-token.json')
 _TOKEN_LOCK = threading.Lock()
 # 续期失败后冷却一段时间：一次请求最多打十几个端点，失败还每请求重试的话，
 # 既拖慢每一轮，也会让 AWS 那边直接把 client 限流。

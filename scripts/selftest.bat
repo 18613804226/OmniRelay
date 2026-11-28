@@ -1,18 +1,13 @@
-@echo off
+﻿@echo off
 rem ---------------------------------------------------------------
-rem  Inner worker for probe.bat.  ASCII only.
-rem  Finds a REAL python.exe. The "python" on PATH is the Microsoft
-rem  Store alias stub, which exits without running anything.
+rem  Offline check: syntax + parser assertions. No network needed.
+rem  ASCII only on purpose (Chinese text in a .bat breaks cmd.exe).
 rem ---------------------------------------------------------------
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 set "PYTHONIOENCODING=utf-8"
-set "QUICK_AGENT_MODE=smart"
-set "QUICK_THINKING=low"
 set "PY="
-
-if exist "%~dp0python.exe" set "PY=%~dp0python.exe"
-
+if exist "%~dp0..\python.exe" set "PY=%~dp0..\python.exe"
 if not defined PY (
   for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\Programs\Python" 2^>nul') do (
     if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\%%D\python.exe" (
@@ -20,32 +15,36 @@ if not defined PY (
     )
   )
 )
-
 if not defined PY if exist "C:\Python313\python.exe" set "PY=C:\Python313\python.exe"
-if not defined PY if exist "C:\Python312\python.exe" set "PY=C:\Python312\python.exe"
-if not defined PY if exist "C:\Python311\python.exe" set "PY=C:\Python311\python.exe"
-
+if not defined PY (
+  for /f "delims=" %%P in ('where python 2^>nul') do (
+    if not defined PY set "PY=%%P"
+  )
+)
 if not defined PY (
   for /f "delims=" %%P in ('where python 2^>nul ^| findstr /v /i "WindowsApps"') do (
     if not defined PY set "PY=%%P"
   )
 )
-
 if not defined PY (
   echo [ERROR] python.exe not found.
-  echo         Install Python 3.10+ or use the packaged exe.
+  pause
   exit /b 1
 )
 
 echo python = %PY%
 echo.
-"%PY%" -c "import sys;print('version =',sys.version.split()[0]);print('exe     =',sys.executable)"
+echo [1/2] syntax check ...
+"%PY%" -m py_compile "%~dp0..\quick_proxy.py" "%~dp0..\qr_runtime.py" "%~dp0..\qr_common.py" "%~dp0..\qr_auth.py" "%~dp0..\qr_diagnostics.py" "%~dp0..\qr_protocols.py" "%~dp0..\qr_agents.py" "%~dp0..\qr_providers.py"
 if errorlevel 1 (
-  echo [ERROR] that interpreter cannot run. 
+  echo [ERROR] syntax error - send me the line number above.
+  pause
   exit /b 1
 )
+echo       ok
 echo.
-
-"%PY%" "%~dp0quick_proxy.py" --probe
+echo [2/2] parser selftest ...
 echo.
-echo exit code = %ERRORLEVEL%
+"%PY%" "%~dp0..\quick_proxy.py" --selftest
+echo.
+pause

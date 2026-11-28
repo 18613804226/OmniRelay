@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import ssl
 import sys
 import threading
@@ -31,6 +32,29 @@ def _base_dir():
 
 
 BASE = _base_dir()
+
+# 运行期产物（日志、令牌缓存、会话 id、统计、请求记录……）统一放进 state/，
+# 程序目录只保留源码、exe 和用户提供的凭据。老版本散在根目录的同名文件会在
+# 第一次访问时自动迁移进来（只做单向迁移，不读旧位置）。
+STATE_DIR = os.environ.get('QUICK_STATE_DIR') or os.path.join(BASE, 'state')
+
+
+def state_path(name):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+    except Exception:
+        return os.path.join(BASE, name)
+    p = os.path.join(STATE_DIR, name)
+    old = os.path.join(BASE, name)
+    if os.path.exists(old) and old != p:
+        try:
+            if os.path.exists(p):
+                os.remove(old)
+            else:
+                shutil.move(old, p)
+        except Exception:
+            pass
+    return p
 
 
 def _search_dirs():
@@ -59,9 +83,8 @@ def _find_file(name):
 
 CAPTURE = _find_file('captured-session.json')
 AUTH_FILE = _find_file('quick-auth.json')
-# Keep the log next to the credentials that are actually in use, so the exe can
-# be launched from anywhere and the log still lands where the user expects.
-LOG = os.path.join(os.path.dirname(AUTH_FILE or CAPTURE or BASE), 'quick-proxy.log')
+# 日志落回 state/，不再跟着凭据文件走，程序目录保持干净。
+LOG = state_path('quick-proxy.log')
 
 PORT = int(os.environ.get('QUICK_WS_PORT') or 8767)
 MODEL = os.environ.get('QUICK_WS_MODEL') or 'quick-client'
@@ -124,7 +147,7 @@ def _load_session_id(name='quick-session.txt', env_key='QUICK_SESSION_ID'):
     env = (os.environ.get(env_key) or '').strip()
     if env:
         return env
-    path = os.path.join(os.path.dirname(AUTH_FILE) if AUTH_FILE else BASE, name)
+    path = state_path(name)
     try:
         with open(path, 'r', encoding='utf-8') as f:
             saved = f.read().strip()
@@ -204,7 +227,7 @@ def _head_key(hist_text, head_text=''):
 
 
 def _state_path():
-    return os.path.join(os.path.dirname(LOG), 'quick-send-state.json')
+    return state_path('quick-send-state.json')
 
 
 _STATE = {'items': {}, 'last': SESSION_ID}

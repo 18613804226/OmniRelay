@@ -7,7 +7,7 @@ rem
 rem  This only TESTS one round trip. It does NOT listen on 8767.
 rem  When it passes it offers to start the real proxy for you.
 rem ---------------------------------------------------------------
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo === probe wrapper === > "%~dp0probe.log"
 echo cwd = %CD% >> "%~dp0probe.log"
 echo time = %TIME% >> "%~dp0probe.log"
@@ -28,7 +28,7 @@ if /i not "%GO%"=="y" goto NOAUTO
 echo.
 echo Launching start.bat - KEEP THIS WINDOW OPEN while you use Kilo.
 echo.
-call "%~dp0start.bat"
+call "%~dp0..\start.bat"
 goto END
 
 :NOAUTO

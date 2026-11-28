@@ -12,33 +12,22 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import qr_common
+import qr_icons
 import qr_providers
 
 BASE = (os.path.dirname(sys.executable)
         if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.abspath(__file__)))
-SETTINGS = os.path.join(BASE, 'quick-ui.json')
-
-
-def _log_dir():
-    for n in ('quick-auth.json', 'captured-session.json'):
-        if os.path.exists(os.path.join(BASE, n)):
-            return BASE
-    cap = os.path.join(BASE, 'capture')
-    if os.path.isdir(cap):
-        for n in ('quick-auth.json', 'captured-session.json'):
-            if os.path.exists(os.path.join(cap, n)):
-                return BASE
-    return os.path.dirname(BASE)
-
-
-STATS_FILE = os.path.join(_log_dir(), 'quick-stats.json')
-REQUESTS_FILE = os.path.join(_log_dir(), 'quick-requests.jsonl')
+SETTINGS = qr_common.state_path('quick-ui.json')
+STATS_FILE = qr_common.state_path('quick-stats.json')
+REQUESTS_FILE = qr_common.state_path('quick-requests.jsonl')
 
 FIELDS = [
     ('QUICK_WS_PORT', '监听端口', '8767', 'base URL: http://127.0.0.1:<端口>/v1'),
@@ -53,12 +42,69 @@ TOGGLES = [
     ('QUICK_DELTA', '增量发送', '每轮只发新增', True),
     ('QUICK_AUTO_TOKEN', '自动凭据', '凭据管理器读令牌', True),
     ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手', False),
+    ('QUICK_DIRECT_CHAT', '直聊模式', '关闭才看得到截图附件（开启更简短）', False),
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
 DEFAULTS.update({k: d for k, _, _, d in TOGGLES})
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _NEW_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+VERSION = '0.0.19'
+ICO_B64 = qr_icons.ICO_B64
+PNG192 = qr_icons.PNG192
+PNG512 = qr_icons.PNG512
+
+CTRL_PORT = 8797
+
+
+def _listener_pids(port):
+    try:
+        out = subprocess.run(
+            ['netstat', '-ano', '-p', 'tcp'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8',
+            errors='replace', creationflags=_NO_WINDOW).stdout
+    except Exception:
+        return []
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == 'TCP' \
+                and parts[3].upper() == 'LISTENING' \
+                and parts[1].endswith(':' + str(port)):
+            if parts[4].isdigit() and int(parts[4]) != os.getpid():
+                pids.add(parts[4])
+    return sorted(pids)
+
+
+def _kill_listener(port):
+    killed = []
+    for pid in _listener_pids(port):
+        try:
+            subprocess.run(
+                ['taskkill', '/F', '/PID', pid],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
+
+
+def _http_json(url, timeout=0.8):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8', 'replace'))
+    except Exception:
+        return None
+
+
+def _msg_box(text):
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, 'quickrelay', 0x10)
+    except Exception:
+        print(text)
 
 
 def _server_cmd():
@@ -66,6 +112,10 @@ def _server_cmd():
         exe = os.path.join(BASE, 'quick-proxy.exe')
         return [exe, '--server'] if os.path.exists(exe) else []
     return [sys.executable, os.path.join(BASE, 'quick_proxy.py'), '--server']
+
+
+class _UIServer(ThreadingHTTPServer):
+    allow_reuse_address = False
 
 
 class State:
@@ -110,6 +160,29 @@ class State:
         with self.lock:
             self.lines.append(text)
 
+    def _ws_port(self):
+        try:
+            return int(str(self.cfg.get('QUICK_WS_PORT') or 8767).strip())
+        except Exception:
+            return 8767
+
+    def _port_busy(self, port):
+        import socket as _socket
+        s = _socket.socket()
+        s.settimeout(0.4)
+        try:
+            s.connect(('127.0.0.1', port))
+            return True
+        except Exception:
+            return False
+        finally:
+            s.close()
+
+    def _kill_port(self, port):
+        """结束所有正在监听该端口的进程（清掉历史遗留的孤儿服务）。"""
+        for pid in _kill_listener(port):
+            self.log('>> 已结束占用端口 %d 的进程 pid %s\n' % (port, pid))
+
     def spawn(self, args, tag):
         cmd = _server_cmd()
         if not cmd:
@@ -119,9 +192,16 @@ class State:
             if self.proc and self.proc.poll() is None:
                 self.log('>> 已在运行（pid %d）\n' % self.proc.pid)
                 return False
+        if not args:
+            port = self._ws_port()
+            if self._port_busy(port):
+                self.log('!! 端口 %d 已被占用（可能是旧的 quick-proxy / python 服务）。\n'
+                         '   点「停止中继」清理，或在任务管理器结束它。\n' % port)
+                return False
         try:
             proc = subprocess.Popen(
                 cmd + args, env=self.env(),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace', bufsize=1,
                 creationflags=_NO_WINDOW | _NEW_GROUP)
@@ -145,12 +225,31 @@ class State:
     def stop(self):
         with self.lock:
             proc = self.proc
+            self.proc = None
+        port = self._ws_port()
         if proc and proc.poll() is None:
             self.log('>> 停止子进程 pid %d\n' % proc.pid)
             try:
-                proc.terminate()
+                if os.name == 'nt':
+                    # onefile exe 是「引导进程 + 真正干活的子进程」，只 terminate
+                    # 父进程会留下孤儿服务继续占端口，所以 /T 连整棵进程树一起杀。
+                    subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+                else:
+                    proc.kill()
             except Exception as e:
                 self.log('!! 停止失败: %s\n' % e)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        # 再兜底清掉仍占着端口的进程（历史遗留的孤儿 python/quick-proxy）
+        if os.name == 'nt' and self._port_busy(port):
+            self._kill_port(port)
         return True
 
     def stats(self):
@@ -231,31 +330,52 @@ PAGE = r'''<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>quickrelay</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#4f7cff">
 <style>
 :root{--bg:#f5f6f8;--card:#fff;--ink:#1f2430;--muted:#667085;--line:#e6e8ec;--accent:#4f7cff;
   --ok:#1f9d55;--warn:#b54708;--err:#b42318;--log:#0f1420;--logink:#d6e0f5;--ts:#5f6f8f;
-  --shadow:0 1px 2px rgba(16,24,40,.05)}
+  --shadow:0 1px 2px rgba(16,24,40,.05);--track:#d5dae5;--dot:#c3c9d6;
+  color-scheme:light}
 body.dark{--bg:#0d1220;--card:#161d2c;--ink:#e6eaf3;--muted:#8b95a7;--line:#273043;
   --accent:#5b8bff;--ok:#3ddc84;--warn:#ffb86b;--err:#ff8a8a;--log:#0a0f1a;--logink:#d6e0f5;
-  --ts:#4f5f7f;--shadow:0 1px 2px rgba(0,0,0,.3)}
+  --ts:#4f5f7f;--shadow:0 1px 2px rgba(0,0,0,.3);--track:#39425a;--dot:#4a5470;
+  color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.55 "Inter","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",
-  "PingFang SC","Noto Sans SC",system-ui,sans-serif;color:var(--ink);background:var(--bg);
-  min-height:100vh;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-.wrap{max-width:1120px;margin:0 auto;padding:12px 20px 30px}
+::selection{background:rgba(79,124,255,.28)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:rgba(102,112,133,.35);border-radius:6px}
+::-webkit-scrollbar-thumb:hover{background:rgba(102,112,133,.55)}
+::-webkit-scrollbar-track{background:transparent}
+html,body{height:100%}
+body{margin:0;font:14px/1.6 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",
+  "Microsoft YaHei",Inter,"PingFang SC","Noto Sans SC",system-ui,sans-serif;color:var(--ink);
+  background:var(--bg);height:100%;overflow:hidden;-webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;font-optical-sizing:auto;font-synthesis:none;
+  letter-spacing:.005em}
+.wrap{max-width:1120px;margin:0 auto;padding:12px 20px 30px;height:100%;display:flex;
+  flex-direction:column;min-height:0}
+section{flex:1;min-height:0;overflow-y:auto}
+#tab-overview{display:flex;flex-direction:column;overflow:hidden}
+#tab-overview[hidden]{display:none}
+#tab-overview .logwrap{flex:1;height:auto;min-height:120px}
 .topbar{display:flex;align-items:center;gap:12px;padding:8px 4px 10px}
-.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:#fff;font-weight:700;
-  font-size:15px;background:linear-gradient(135deg,var(--accent),#8a5cf6)}
-nav.tabs{display:flex;gap:2px;margin-left:6px}
+nav.tabs{display:flex;gap:2px;margin-left:0}
 nav.tabs button{border:0;background:transparent;color:var(--muted);font:600 13px inherit;padding:7px 12px;
   border-radius:8px;cursor:pointer;height:auto}
 nav.tabs button.on{background:var(--card);color:var(--ink);box-shadow:var(--shadow)}
 .spacer{flex:1}
 .iconbtn{border:1px solid var(--line);background:var(--card);color:var(--muted);border-radius:9px;
   padding:6px 9px;font:12px inherit;cursor:pointer;height:auto}
+.iconbtn.theme{width:32px;height:30px;padding:0;display:grid;place-items:center;color:var(--ink)}
+.iconbtn.theme svg{width:16px;height:16px;display:block}
+.iconbtn.theme .ico-sun{display:none}
+body.dark .iconbtn.theme .ico-moon{display:none}
+body.dark .iconbtn.theme .ico-sun{display:block}
 .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;
   background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--muted)}
-.dot{width:8px;height:8px;border-radius:50%;background:#c3c9d6}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dot)}
 .dot.on{background:var(--ok);animation:pulse 1.6s infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(31,157,85,.35)}70%{box-shadow:0 0 0 7px rgba(31,157,85,0)}100%{box-shadow:0 0 0 0 rgba(31,157,85,0)}}
 section[hidden]{display:none}
@@ -268,7 +388,7 @@ section[hidden]{display:none}
 .ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;font-weight:700;color:#fff;
   background:linear-gradient(135deg,var(--accent),#8a5cf6);flex:none}
 .listrow .meta{flex:1;min-width:0}
-.listrow .name{font-size:14px;font-weight:600;color:var(--ink)}
+.listrow .name{font-size:14px;font-weight:600;color:var(--ink);font-family:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",sans-serif}
 .listrow .sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .badge{font-size:11px;color:var(--muted);border:1px solid var(--line);padding:3px 8px;border-radius:999px}
 .badge.ok{color:var(--ok);border-color:rgba(31,157,85,.3)}
@@ -279,11 +399,17 @@ button:hover{filter:brightness(.98)}
 button.primary{background:linear-gradient(135deg,var(--accent),#6b93ff);color:#fff;box-shadow:none}
 button.danger{background:#e5484d;color:#fff;box-shadow:none}
 button.warn{background:#fff4e5;color:#b54708;box-shadow:inset 0 0 0 1px #f5c98a}
+body.dark button.warn{background:rgba(255,184,107,.13);color:#ffc785;box-shadow:inset 0 0 0 1px rgba(255,184,107,.32)}
 button:disabled{opacity:.55;cursor:not-allowed}
+button:active:not(:disabled){transform:scale(.94);filter:brightness(.93)}
+button.busy{pointer-events:none;opacity:.85}
+.spin{display:inline-block;width:11px;height:11px;border:2px solid rgba(255,255,255,.35);
+  border-top-color:#fff;border-radius:50%;animation:rot .7s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes rot{to{transform:rotate(360deg)}}
 .cards{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
 .card{background:var(--bg);border:1px solid var(--line);border-radius:11px;padding:8px 10px}
 .card .k{color:var(--muted);font-size:10.5px}
-.card .v{font-size:16px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+.card .v{font-size:16.5px;font-weight:650;color:var(--accent);font-variant-numeric:tabular-nums;font-family:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",sans-serif}
 .cards.off{opacity:.5}
 .fgrid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .field label{display:block;color:#475467;font-size:13px;font-weight:600;margin-bottom:6px}
@@ -317,7 +443,7 @@ body.dark .opt .name{color:#dbe2f0}
 .opt .desc{font-size:12px;color:#8a94a6;margin-top:2px}
 .switch{display:inline-flex;align-items:center;cursor:pointer;flex:none}
 .switch input{display:none}
-.track{width:36px;height:20px;border-radius:999px;background:#d5dae5;position:relative;transition:.15s}
+.track{width:36px;height:20px;border-radius:999px;background:var(--track);position:relative;transition:.15s}
 .track:after{content:'';position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:2px;left:2px;transition:.15s}
 .switch input:checked + .track{background:var(--accent)}
 .switch input:checked + .track:after{left:18px}
@@ -364,6 +490,7 @@ table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink
 @keyframes pop{from{transform:scale(.96);opacity:0}to{transform:scale(1);opacity:1}}
 .warnicon{width:38px;height:38px;border-radius:12px;background:#fff4e5;color:#b54708;display:grid;
   place-items:center;font-weight:700;font-size:20px;margin-bottom:10px}
+body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
 .modal-card h3{margin:0 0 6px;font-size:15px}
 .modal-card p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.65}
 .modal-btns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
@@ -373,7 +500,6 @@ table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="logo">Q</div>
     <nav class="tabs">
       <button data-tab="overview" class="on">概览</button>
       <button data-tab="config">配置</button>
@@ -383,7 +509,15 @@ table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink
     </nav>
     <div class="spacer"></div>
     <div class="pill"><span class="dot" id="dot"></span><span id="status">未启动</span></div>
-    <button class="iconbtn" id="btnTheme">🌗</button>
+    <button class="iconbtn theme" id="btnTheme" title="切换明暗主题" aria-label="切换明暗主题">
+      <svg class="ico-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+        stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 13.1A8.6 8.6 0 1 1 10.9 3a6.7 6.7 0 0 0 10.1 10.1z"/></svg>
+      <svg class="ico-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+        stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="4.1"/>
+        <path d="M12 2.6v2.1M12 19.3v2.1M2.6 12h2.1M19.3 12h2.1M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>
+    </button>
   </div>
 
   <section id="tab-overview">
@@ -481,6 +615,9 @@ table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink
         一键写配置：<code>python quick_proxy.py --setup-agent kilo|cline</code>。<br><br>
         非标准客户端：任何 POST 路径都会尝试解析；认不出的请求记录到
         <code>quick-client.jsonl</code>。
+        <div class="hint" style="margin-top:10px">
+          界面版本 <b id="verText">-</b> · 中继 pid <b id="srvPid">-</b>
+        </div>
       </div>
     </div>
   </section>
@@ -504,7 +641,7 @@ const UNITS = {QUICK_WS_TIMEOUT:'ms', QUICK_MAX_BYTES:'字节', QUICK_HIST_CHARS
 const BASE_KEYS = ['QUICK_WS_PORT','QUICK_AGENT_MODE'];
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
-let cfg = {}, logLen = 0, autoScroll = true, running = false;
+let cfg = {}, logLen = 0, autoScroll = true, running = false, busy = false;
 
 function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
 function fmtBytes(v){v=Number(v)||0; if(v<1024) return v+' B'; if(v<1048576) return (v/1024).toFixed(1)+' KB'; return (v/1048576).toFixed(2)+' MB';}
@@ -682,7 +819,9 @@ async function refresh(){
     $('#ovSub').textContent = '本地 OpenAI 兼容中继 · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1') : '未启动');
     $('#ovBadge').textContent = running ? '在线' : '离线';
     $('#ovBadge').classList.toggle('ok', running);
-    $$('.js-toggle').forEach(b => { b.textContent = running ? '停止' : '启动中继'; b.classList.toggle('danger', running); b.classList.toggle('primary', !running); });
+    $('#srvPid').textContent = running ? String(r.pid || '-') : '-';
+    if(r.version) $('#verText').textContent = r.version;
+    if(!busy) $$('.js-toggle').forEach(b => { b.textContent = running ? '停止' : '启动中继'; b.classList.toggle('danger', running); b.classList.toggle('primary', !running); });
     try{
       const rq = await api('/api/requests');
       $('#reqlist').innerHTML = (rq.requests||[]).slice(-5).reverse().map(x =>
@@ -697,9 +836,39 @@ async function refresh(){
   setTimeout(refresh, 1000);
 }
 
+function setToggleBusy(on, text){
+  busy = on;
+  $$('.js-toggle').forEach(b => {
+    b.disabled = on;
+    b.classList.toggle('busy', on);
+    if(on) b.innerHTML = '<span class="spin"></span>' + text;
+  });
+}
+async function waitState(wantRun, timeout){
+  const t0 = Date.now();
+  while(Date.now() - t0 < timeout){
+    try{
+      const r = await api('/api/running');
+      running = !!r.running;
+      if(running === wantRun) return true;
+    }catch(e){}
+    await new Promise(s => setTimeout(s, 250));
+  }
+  return false;
+}
 async function toggleServer(){
+  if(busy) return;
   if(running){
-    if(await askConfirm('停止中继', '这会关闭本地中继进程，正在进行的对话会中断。', '停止')) await api('/api/stop');
+    if(!(await askConfirm('停止中继', '这会关闭本地中继进程，正在进行的对话会中断。', '停止'))) return;
+    setToggleBusy(true, '停止中…');
+    try{
+      const r = await api('/api/stop', {});
+      if(r && r.port_busy){
+        alert('中继进程已结束，但端口 ' + r.port + ' 仍被其他进程占用。\n请用任务管理器结束占用该端口的进程，或改一个端口再启动。');
+      }
+    }catch(e){ alert('停止请求失败：' + e); }
+    await waitState(false, 5000);
+    setToggleBusy(false);
     return;
   }
   const p = String(cfg.QUICK_WS_PORT || '').trim();
@@ -707,24 +876,28 @@ async function toggleServer(){
   const inp = document.querySelector('[data-k="QUICK_WS_PORT"]');
   if(inp) inp.classList.toggle('bad', !ok);
   if(!ok){ if(inp) inp.focus(); return; }
-  await api('/api/config', cfg); await api('/api/start', cfg);
+  setToggleBusy(true, '启动中…');
+  await api('/api/config', cfg);
+  const r = await api('/api/start', cfg);
+  if(r && r.ok === false) alert('启动失败：端口 ' + p + ' 已被占用。先点「停止」或在任务管理器结束旧进程。');
+  await waitState(true, 8000);
+  setToggleBusy(false);
 }
 $$('.js-toggle').forEach(b => b.onclick = toggleServer);
 
 $('#btnSelf').onclick = () => api('/api/probe', {flag:'--selftest'});
 $('#btnHs').onclick = () => api('/api/probe', {flag:'--handshake'});
 $('#btnProbe').onclick = async () => {
-  if(await askConfirm('真实提问会消耗额度', '这会向 Quick 发送一条真实消息并消耗少量额度，仅用于验证整条链路是否正常。', '确定提问'))
+    if(await askConfirm('真实提问会消耗额度', '这会向 Quick 发送一条真实消息并消耗少量额度，仅用于验证整条链路是否正常。', '确定提问'))
     api('/api/probe', {flag:'--probe'});
 };
-$('#btnClear').onclick = () => api('/api/clearlog').then(() => renderLog(''));
+$('#btnClear').onclick = () => api('/api/clearlog', {}).then(() => renderLog(''));
 $('#btnCopy').onclick = () => navigator.clipboard.writeText($('#log').innerText);
 $('#btnCopyUrl').onclick = () => navigator.clipboard.writeText($('#baseurl').textContent);
 $('#autoScroll').onchange = e => autoScroll = e.target.checked;
-$('#btnQuit').onclick = async () => { await api('/api/quit'); window.close(); };
-window.addEventListener('beforeunload', () => {
-  try { navigator.sendBeacon('/api/quit', new Blob(['{}'], {type:'application/json'})); } catch(e){}
-});
+$('#btnQuit').onclick = async () => { await api('/api/quit', {}); window.close(); };
+/* 注意：不能在 beforeunload 里自动退出服务——F5 刷新也会触发，
+   会把 UI 服务误杀。关闭窗口留着服务没坏处：下次启动同版本会直接复用并打开窗口。 */
 
 /* ---- modal ---- */
 let confirmResolve = null;
@@ -753,6 +926,7 @@ $('#btnTheme').onclick = () => {
 (async () => {
   const c = await api('/api/config');
   cfg = Object.assign({}, c); render(); refresh(); loadProviders();
+  if('serviceWorker' in navigator){ navigator.serviceWorker.register('/sw.js').catch(() => {}); }
 })();
 </script>
 </body>
@@ -810,17 +984,62 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ('/', '/index.html'):
             return self._html()
+        if self.path in ('/favicon.ico', '/icon-192.png', '/icon-512.png'):
+            import base64
+            if self.path == '/favicon.ico':
+                ctype, body = 'image/x-icon', base64.b64decode(ICO_B64)
+            else:
+                ctype = 'image/png'
+                body = base64.b64decode(PNG192 if self.path == '/icon-192.png' else PNG512)
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'max-age=86400')
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+            return
+        if self.path == '/sw.js':
+            body = (b"self.addEventListener('install',e=>self.skipWaiting());"
+                    b"self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));"
+                    b"self.addEventListener('fetch',e=>{});")
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/javascript; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+            return
+        if self.path == '/manifest.json':
+            return self._send({
+                'id': '/', 'name': 'quickrelay', 'short_name': 'quickrelay',
+                'start_url': '/', 'scope': '/', 'display': 'standalone',
+                'background_color': '#0d1220', 'theme_color': '#4f7cff',
+                'icons': [
+                    {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
+                    {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png',
+                     'purpose': 'any'},
+                ]})
         if self.path == '/api/config':
             return self._send(STATE.cfg)
         if self.path == '/api/stats':
             return self._send(STATE.stats())
         if self.path == '/api/providers':
             return self._send(STATE.providers())
+        if self.path == '/api/version':
+            return self._send({'version': VERSION, 'pid': os.getpid()})
         if self.path == '/api/running':
             with STATE.lock:
                 proc = STATE.proc
             run = bool(proc and proc.poll() is None)
-            return self._send({'running': run, 'pid': (proc.pid if run else 0)})
+            return self._send({'running': run, 'pid': (proc.pid if run else 0),
+                               'port_busy': STATE._port_busy(STATE._ws_port()),
+                               'port': STATE._ws_port(), 'version': VERSION})
         if self.path == '/api/log':
             with STATE.lock:
                 text = ''.join(STATE.lines)
@@ -837,7 +1056,17 @@ class Handler(BaseHTTPRequestHandler):
             STATE.save(self._body())
             return self._send({'ok': STATE.spawn([], 'server')})
         if self.path == '/api/stop':
-            return self._send({'ok': STATE.stop()})
+            ok = STATE.stop()
+            port = STATE._ws_port()
+            for _ in range(15):
+                if not STATE._port_busy(port):
+                    break
+                time.sleep(0.2)
+            else:
+                STATE._kill_port(port)
+                time.sleep(0.3)
+            return self._send({'ok': ok, 'port': port,
+                               'port_busy': STATE._port_busy(port)})
         if self.path == '/api/probe':
             flag = str(self._body().get('flag') or '--selftest')
             return self._send({'ok': STATE.spawn([flag], 'probe')})
@@ -865,9 +1094,45 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send({'ok': False, 'error': str(e)}, 400)
         if self.path == '/api/quit':
             self._send({'ok': True})
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+            def _bye():
+                win = _NATIVE.get('window')
+                if win is not None:
+                    try:
+                        win.destroy()
+                    except Exception:
+                        pass
+                try:
+                    self.server.shutdown()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bye, daemon=True).start()
             return
         return self._send({'error': 'not found'}, 404)
+
+
+_NATIVE = {'window': None}
+
+
+def _native_app(url):
+    """用系统 WebView2 起原生窗口：窗口属于本进程，任务栏/标题栏图标就是本 exe 的。
+    返回 True 表示窗口已正常关闭；pywebview 不可用时返回 False（走浏览器兜底）。"""
+    try:
+        import webview
+    except Exception as e:
+        print('pywebview 不可用，回退浏览器窗口: %s' % e)
+        return False
+    try:
+        win = webview.create_window('quickrelay', url, width=1040, height=780,
+                                    min_size=(900, 620), background_color='#0d1220')
+        _NATIVE['window'] = win
+        webview.start()
+        _NATIVE['window'] = None
+        return True
+    except Exception as e:
+        print('原生窗口启动失败，回退浏览器窗口: %s' % e)
+        return False
 
 
 def _open_app(url):
@@ -895,21 +1160,76 @@ def _open_app(url):
         return False
 
 
+def _kill_other_instances():
+    """打包态启动时结束其它 quick-ui.exe，避免对着旧代码的窗口点按钮。"""
+    if not getattr(sys, 'frozen', False):
+        return
+    try:
+        out = subprocess.run(
+            ['tasklist', '/FI', 'IMAGENAME eq quick-ui.exe', '/FO', 'CSV', '/NH'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8',
+            errors='replace', creationflags=_NO_WINDOW).stdout
+    except Exception:
+        return
+    for line in out.splitlines():
+        parts = line.replace('"', '').split(',')
+        if len(parts) >= 2 and parts[1].strip().isdigit():
+            pid = int(parts[1].strip())
+            if pid != os.getpid():
+                try:
+                    subprocess.run(
+                        ['taskkill', '/F', '/PID', str(pid)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+                except Exception:
+                    pass
+
+
 def main():
-    port = int(os.environ.get('QUICK_UI_PORT') or 0) or 0
-    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    _kill_other_instances()
+    port = int(os.environ.get('QUICK_UI_PORT') or CTRL_PORT)
+    try:
+        httpd = _UIServer(('127.0.0.1', port), Handler)
+    except OSError:
+        info = _http_json('http://127.0.0.1:%d/api/version' % port)
+        if info and info.get('version') == VERSION:
+            # 同一版本已经在跑，直接打开旧界面，避免开一堆窗口
+            try:
+                _open_app('http://127.0.0.1:%d/' % port)
+            except Exception:
+                pass
+            return
+        # 旧版本实例：结束它再接管，防止用户对着旧代码点按钮
+        _kill_listener(port)
+        time.sleep(0.6)
+        try:
+            httpd = _UIServer(('127.0.0.1', port), Handler)
+        except OSError as e:
+            _msg_box('端口 %d 被占用，界面无法启动：%s\n请结束占用该端口的进程后重试。'
+                     % (port, e))
+            return
     url = 'http://127.0.0.1:%d/' % httpd.server_address[1]
     print('quickrelay 界面: ' + url)
-    print('关闭：点窗口右上角关闭按钮（或页面里的「退出界面」），也可在本窗口按 Ctrl+C')
+    print('关闭：点窗口右上角关闭按钮（或页面里的「退出界面」）')
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
     try:
-        _open_app(url)
-    except Exception:
-        pass
-    try:
-        httpd.serve_forever()
+        if not _native_app(url):
+            # 兜底：没有 WebView2 / pywebview 时用浏览器应用窗口
+            try:
+                _open_app(url)
+            except Exception:
+                pass
+            while thread.is_alive():
+                thread.join(0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
         STATE.stop()
         httpd.server_close()
 

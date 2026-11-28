@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Provider 抽象：把上游分成 quick（内置）和 openai（任意兼容 URL）。
 
-配置文件 quick-providers.json：
+配置文件 state/quick-providers.json：
 {"default": "quick", "providers": [{"id": "quick", "type": "quick"}]}
 请求里的 model 写成 provider/model 时按前缀选；否则用 default。
 """
@@ -12,9 +12,14 @@ import os
 import sys
 import tempfile
 
-BASE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
-        else os.path.dirname(os.path.abspath(__file__)))
-FILE = os.path.join(BASE, 'quick-providers.json')
+try:
+    import qr_common
+    BASE = qr_common.BASE
+    FILE = qr_common.state_path('quick-providers.json')
+except Exception:
+    BASE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
+            else os.path.dirname(os.path.abspath(__file__)))
+    FILE = os.path.join(BASE, 'quick-providers.json')
 DEFAULT = {'default': 'quick',
            'providers': [{'id': 'quick', 'type': 'quick', 'label': 'Quick 桌面端'}]}
 

@@ -84,7 +84,7 @@ Quick 桌面端是个聊天客户端：它通过 WebSocket 和服务通信，把
 登录过 Quick 桌面端就**不用抓包**。凭据管理器里存着 `tenant_url`、可续期的 `refresh_token` 和 `client_id` / `client_secret`，中继会自己拼出 WebSocket 地址（`tenant_url` + 固定 ws 路径 + 凭据令牌），并在令牌快过期时用 OIDC 续期。
 
 ```bat
-handshake.bat
+scripts\handshake.bat
 ```
 
 输出 `HANDSHAKE OK` 就直接跳到第 1 步。
@@ -112,7 +112,7 @@ pip install mitmproxy
 
 ### 第 1 步：离线检查解析器
 
-双击 `selftest.bat`，包括语法检查以及解析器和发送状态的断言，不联网、不消耗额度。
+双击 `scripts\selftest.bat`，包括语法检查以及解析器和发送状态的断言，不联网、不消耗额度。
 
 ### 第 2 步：启动中继
 
@@ -204,6 +204,7 @@ prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
 | `QUICK_WS_PORT` | `8767` | 监听端口 |
 | `QUICK_WS_TIMEOUT` | `120000` | 每轮超时（毫秒），超时后发送 `stop_generation` |
 | `QUICK_AGENT_MODE` | `smart` | 默认模型模式；请求里的 `model` 字段优先（填 `balance` 即切换） |
+| `QUICK_DIRECT_CHAT` | `0` | 直聊模式。`1` 走轻量通道（更简短但**看不到图片附件**），`0` 走完整通道（支持截图） |
 | `QUICK_THINKING` | `medium` | 思考预算提示 |
 | `QUICK_DELTA` | `1` | 增量发送；`0` = 每轮重发全部历史 |
 | `QUICK_AUTO_TOKEN` | `1` | 从凭据管理器读取 access token 并续期；没有抓包文件时还会用它合成连接地址 |
@@ -221,14 +222,14 @@ prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
 
 | 命令 | 它能告诉你什么 | 耗额度 |
 |---|---|:---:|
-| `handshake.bat` | 3 秒内：能否打开 socket 并完成 `session_connect`？不发提示词 | 否 |
-| `selftest.bat` | 离线解析器 + 状态机断言 | 否 |
-| `tokenrefresh.bat` | 读取凭据管理器中的 blob 并打印令牌结构 | 否 |
-| `credprobe.bat` | 导出凭据结构，敏感值打码 | 否 |
-| `authscan.bat` | 凭据在这台机器上的位置，以及凭据管理器里有什么 | 否 |
-| `ctxprobe.bat` | 二分测出单帧能装多少字符（目前是 64 KB） | 少量 |
-| `probe.bat` | 端到端问一个真实问题 | 少量 |
-| `deltaprobe.bat` | 服务端真的记得这个 thread 吗？（要求它跨两轮回忆一个数字） | 少量 |
+| `scripts\handshake.bat` | 3 秒内：能否打开 socket 并完成 `session_connect`？不发提示词 | 否 |
+| `scripts\selftest.bat` | 离线解析器 + 状态机断言 | 否 |
+| `scripts\tokenrefresh.bat` | 读取凭据管理器中的 blob 并打印令牌结构 | 否 |
+| `scripts\credprobe.bat` | 导出凭据结构，敏感值打码 | 否 |
+| `scripts\authscan.bat` | 凭据在这台机器上的位置，以及凭据管理器里有什么 | 否 |
+| `scripts\ctxprobe.bat` | 二分测出单帧能装多少字符（目前是 64 KB） | 少量 |
+| `scripts\probe.bat` | 端到端问一个真实问题 | 少量 |
+| `scripts\deltaprobe.bat` | 服务端真的记得这个 thread 吗？（要求它跨两轮回忆一个数字） | 少量 |
 
 ---
 
@@ -342,6 +343,10 @@ python quick_proxy.py --server
 | `qr_providers.py` | 多上游 Provider 抽象（quick / 任意 OpenAI 兼容 URL） |
 | `qr_agents.py` | 把 base URL / model 写进 Kilo Code、Cline 的配置（保留注释） |
 | `qr_ui.py` | HTML 图形界面（参考 Magpie：概览 / 配置 / 供应商 / 用量 / 说明） |
+| `qr_icons.py` | 界面图标资源（ICO / PNG 的 base64 内嵌，打包时无需外部文件） |
+| `scripts\*.bat` | 诊断 / 探针脚本（handshake、selftest、probe 等），日常入口仍是根目录的 `start.bat` / `ui.bat` |
+| `assets\quick-ui.ico` | 打包用的图标源文件（多尺寸 16..256） |
+| `state\` | 运行期产物：日志、令牌缓存、会话 id、用量与请求记录（自动生成，已 gitignore） |
 
 `qr_runtime.py` 在定义完成后导入 `qr_auth`；`qr_diagnostics` 由 `main()` 按需导入。`qr_auth` / `qr_diagnostics` 通过 `qr_common` 共享路径、日志和发送状态，因此两个模块都可以被单独 `import`。PyInstaller 会沿 import 自动把 `qr_*.py` 打进同一个 exe。
 
@@ -361,6 +366,22 @@ python quick_proxy.py --server
 > [!IMPORTANT]
 > 打包**不能**去掉对凭据管理器的依赖（这正是设计目的：令牌靠它保持新鲜）。
 
+**手动打包命令**（如不想用 `build-exe.bat`）：
+
+```powershell
+# 1. 安装 PyInstaller（界面窗口还需要 pywebview + pythonnet）
+pip install --upgrade pyinstaller pywebview pythonnet
+
+# 2. 打包中继本体（控制台程序）
+python -m PyInstaller --onefile --clean --noconfirm --name quick-proxy --distpath dist --workpath build --specpath build quick_proxy.py
+
+# 3. 打包界面程序（无控制台窗口；图标要写绝对路径）
+python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --clean --noconfirm --name quick-ui --distpath dist --workpath build --specpath build qr_ui.py
+```
+
+> [!IMPORTANT]
+> 打包**不能**去掉对凭据管理器的依赖（这正是设计目的：令牌靠它保持新鲜）。
+
 ---
 
 ## ⚠️ 已知限制
@@ -372,6 +393,7 @@ python quick_proxy.py --server
 | **`turn_usage` 的 token 计数不是真的** | 30 KB 的提示词会报 `input_tokens` 为 `4`。不要基于它做预算逻辑；同一帧里的 `context_window` **是**真实的 |
 | **仅 Windows 支持凭据相关功能** | 代理核心本身可移植，但认证路径假定存在凭据管理器 |
 | **逆向实现的客户端** | 服务端一旦改动就可能失效；这些探针的存在就是为了让你判断**哪一层**坏了 |
+| **上游身份冲突** | Quick 会把客户端系统提示里的「你是 Kilo / 某个模型」当作注入并拒答；中继在发送前会把这类身份句中性化成通用助手描述（工具协议原样保留），日志里会打 `system prompt neutralized` |
 | **TLS / 域名反代** | 已支持（`QUICK_TLS_CERT` / `QUICK_TLS_KEY`），但需要自行准备证书并在 hosts 里把目标域名指到 `127.0.0.1`，客户端需信任该证书 |
 
 ---

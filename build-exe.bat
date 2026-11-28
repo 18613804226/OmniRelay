@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 rem ---------------------------------------------------------------
 rem  Build a single-file quick-proxy.exe with PyInstaller.
 rem  Output: dist\quick-proxy.exe
@@ -31,7 +31,7 @@ echo python = %PY%
 echo.
 
 echo [1/4] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_ui.py"
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_icons.py" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] syntax error, see the line number above.
   pause
@@ -41,7 +41,7 @@ echo       ok
 
 echo.
 echo [2/4] installing pyinstaller (skipped when already present) ...
-"%PY%" -m pip install --quiet --upgrade pyinstaller
+"%PY%" -m pip install --quiet --upgrade pyinstaller pywebview pythonnet
 if errorlevel 1 echo [WARN] pip failed - continuing in case pyinstaller already exists.
 
 echo.
@@ -55,7 +55,7 @@ if errorlevel 1 (
 
 echo.
 echo [4/4] building quick-ui.exe (config panel, no console) ...
-"%PY%" -m PyInstaller --onefile --noconsole --clean --noconfirm --name quick-ui --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0qr_ui.py"
+"%PY%" -m PyInstaller --onefile --noconsole --icon "%~dp0assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --clean --noconfirm --name quick-ui --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] ui build failed.
   pause
