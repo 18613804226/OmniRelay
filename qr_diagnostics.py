@@ -672,7 +672,7 @@ def selftest():
                 pass
 
         # 用 fake WS 验证 ask_quick 收到 ClientDisconnected 时会发 stop_generation
-        _qws_saved = (_qws.WSClient, _qws.get_config_async, _qws._stop_turn, _qws._warm_take, _qws._warm_put, _qws._warm_drop)
+        _qws_saved = (_qws.WSClient, _qws.get_config_async, _qws._stop_turn, _qws._warm_take, _qws._warm_put, _qws._warm_drop, _qws.PING_INTERVAL_S)
         try:
             class FakeWS(MockWS):
                 def __init__(self, url, timeout_s):
@@ -702,9 +702,68 @@ def selftest():
                 ask_disc = True
             check('ask_quick sends stop_generation on ClientDisconnected',
                   ask_disc and stopped == ['sid-abort-1'])
+
+            # 验证长耗时等待期间定时发送 ping 心跳帧
+            sent_frames = []
+            _qws.PING_INTERVAL_S = 0.02
+
+            class PingFakeWS(MockWS):
+                def __init__(self, url, timeout_s):
+                    super().__init__()
+                    self._frames = [
+                        (0.0, b'{"payload":"' + base64.b64encode(b'{"type":"session_established","payload":{}}') + b'"}'),
+                        (0.03, b'{"payload":"' + base64.b64encode(b'{"type":"thinking_delta","payload":{"delta":"... "}}') + b'"}'),
+                        (0.0, b'{"payload":"' + base64.b64encode(b'{"type":"text_complete","payload":{"text":"ok"}}') + b'"}'),
+                    ]
+
+                def send(self, data, opcode=2):
+                    sent_frames.append(data)
+
+                def recv_message(self):
+                    delay, frame = self._frames.pop(0)
+                    if delay > 0:
+                        time.sleep(delay)
+                    return frame
+
+            _qws.WSClient = PingFakeWS
+            ping_ans = _qws.ask_quick('hello', session_id='sid-ping-1')
+            decoded_sent = [
+                json.loads(base64.b64decode(json.loads(f)['payload']['payload']).decode('utf-8'))
+                for f in sent_frames
+            ]
+            ping_frames = [x for x in decoded_sent if x.get('type') == 'ping']
+            check('ask_quick sends periodic ping keepalive frame',
+                  ping_ans == 'ok'
+                  and len(ping_frames) >= 1
+                  and isinstance((ping_frames[0].get('payload') or {}).get('timestamp'), int))
+
+            # 验证上游 error 帧（如 IDLE_TIMEOUT）会直接抛出明确错误而不是静默空回复
+            class ErrFakeWS(MockWS):
+                def __init__(self, url, timeout_s):
+                    super().__init__()
+                    err_raw = b'{"type":"error","code":"IDLE_TIMEOUT","message":"Client sent no frames for >95 seconds"}'
+                    self._frames = [
+                        b'{"payload":"' + base64.b64encode(b'{"type":"session_established","payload":{}}') + b'"}',
+                        b'{"payload":"' + base64.b64encode(err_raw) + b'"}',
+                    ]
+
+                def recv_message(self):
+                    return self._frames.pop(0)
+
+            _qws.WSClient = ErrFakeWS
+            raised_err = None
+            try:
+                _qws.ask_quick('hello', session_id='sid-err-1')
+            except Exception as ex:
+                raised_err = ex
+            check('ask_quick surfaces upstream error instead of empty answer',
+                  isinstance(raised_err, RuntimeError)
+                  and 'IDLE_TIMEOUT' in str(raised_err)
+                  and '95 seconds' in str(raised_err)
+                  and _qp._mg_no_fresh_retry(raised_err))
         finally:
             (_qws.WSClient, _qws.get_config_async, _qws._stop_turn,
-             _qws._warm_take, _qws._warm_put, _qws._warm_drop) = _qws_saved
+             _qws._warm_take, _qws._warm_put, _qws._warm_drop, _qws.PING_INTERVAL_S) = _qws_saved
 
         # ---- resolved_model 与 cache_read/write_tokens 统计 ----
         import tempfile as _tf
@@ -726,6 +785,37 @@ def selftest():
                       and _qp.STATS['cache_read_tokens'] >= 80000
                       and _qp._REQ_RING[-1]['cache_read_tokens'] == 80000
                       and _qp._REQ_RING[-1]['resolved_model'] == 'us.anthropic.claude-sonnet-5')
+
+                # ── slim_tool_result & Magpie tool_slimmer ──
+                read_sample = ('    def foo():\n\n\n\n    pass  \n'
+                               + '    x = 1\n' * 10
+                               + '    long = "' + ('a' * 1500) + '"\n')
+                check('slim_tool_result preserves read code verbatim',
+                      slim_tool_result('read', read_sample) == read_sample)
+
+                bash_sample = '\x1b[32mOK\x1b[0m   \r\n' + ('WARN duplicate line entry from build step   \r\n' * 60)
+                slimmed_bash = slim_tool_result('bash', bash_sample)
+                check('slim_tool_result slims bash ANSI, trailing spaces and repeats',
+                      '\x1b[' not in slimmed_bash
+                      and '\r' not in slimmed_bash
+                      and '   \n' not in slimmed_bash
+                      and '共重复 60 次' in slimmed_bash)
+
+                meta_map = {'call_r': {'name': 'read'}, 'call_b': {'name': 'bash'}}
+                delta_msgs = [
+                    {'role': 'tool', 'tool_call_id': 'call_r', 'content': read_sample},
+                    {'role': 'tool', 'tool_call_id': 'call_b', 'content': bash_sample},
+                ]
+                rendered_delta = mg_render_delta(
+                    delta_msgs,
+                    tool_slimmer=lambda mm, b: slim_tool_result(
+                        mm.get('name') or (meta_map.get(mm.get('tool_call_id') or '') or {}).get('name') or '', b
+                    ),
+                )
+                check('mg_render_delta applies tool_slimmer to bash but keeps read verbatim',
+                      read_sample in rendered_delta
+                      and '共重复 60 次' in rendered_delta
+                      and '\x1b[' not in rendered_delta)
             finally:
                 _qp.STATS_FILE, _qp.REQUEST_LOG = saved_st[0], saved_st[1]
                 _qp.STATS.clear()

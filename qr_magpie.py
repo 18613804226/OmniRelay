@@ -281,9 +281,11 @@ def _mg_is_tool(m):
     return mg_canon_role(m.get('role')) == 'tool' or m.get('role') == 'function'
 
 
-def _mg_tool_block(m, cap, stats=None):
+def _mg_tool_block(m, cap, stats=None, tool_slimmer=None):
     """translate.mjs toolBlock"""
     body = mg_text_of(m.get('content'))
+    if tool_slimmer is not None and body:
+        body = tool_slimmer(m, body)
     if nbytes(body) > cap:
         body = mg_shrink_tool(body, cap)
         if stats is not None:
@@ -391,7 +393,7 @@ def _mg_last_turn_cap(budget):
     return max(MG_USER_TURN_CAP, int(math.floor(budget * 0.6)))
 
 
-def mg_render_transcript(messages, system_text, max_bytes=None, stats=None):
+def mg_render_transcript(messages, system_text, max_bytes=None, stats=None, tool_slimmer=None):
     """translate.mjs renderTranscript：整段对话渲染成文本（新 thread 用）。
 
     旧工具结果压到 2 KB、放不下时丢最老的块并标 omitted；最后一条用户消息裸发。"""
@@ -413,7 +415,8 @@ def mg_render_transcript(messages, system_text, max_bytes=None, stats=None):
     blocks = []
     for i, m in enumerate(messages):
         if _mg_is_tool(m):
-            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap, stats))
+            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap,
+                                         stats, tool_slimmer))
         elif i == len(messages) - 1 and mg_canon_role(m.get('role')) == 'user':
             t = mg_text_of(m.get('content'))
             if nbytes(t) > turn_cap:
@@ -435,7 +438,7 @@ def mg_render_transcript(messages, system_text, max_bytes=None, stats=None):
     return '\n\n'.join(parts)
 
 
-def mg_render_delta(delta, max_bytes=None, stats=None):
+def mg_render_delta(delta, max_bytes=None, stats=None, tool_slimmer=None):
     """translate.mjs renderDelta：只渲染这条 thread 还没见过的新消息。
 
     工具结果用 [tool_result …] 块、用户消息裸文本，块之间空一行。"""
@@ -448,7 +451,8 @@ def mg_render_delta(delta, max_bytes=None, stats=None):
     blocks = []
     for i, m in enumerate(delta):
         if _mg_is_tool(m):
-            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap, stats))
+            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap,
+                                         stats, tool_slimmer))
             continue
         role = mg_canon_role(m.get('role'))
         if role == 'assistant':
@@ -1452,9 +1456,10 @@ MG_SESSIONS = MgSessionStore(file=state_path('quick-sessions.json'))
 
 
 def _mg_no_fresh_retry(e):
-    """这些错误换一条新 thread 重试也没用：鉴权失败、超时、单帧超限。"""
+    """这些错误换一条新 thread 重试也没用：鉴权失败、超时、单帧超限、服务端空闲断开。"""
     s = str(e)
     return ('拒绝了这次连接' in s or 'timeout after' in s or '超过 64 KB' in s
+            or 'IDLE_TIMEOUT' in s
             or ('handshake failed' in s and (' 401' in s or ' 403' in s)))
 
 

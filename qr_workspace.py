@@ -499,6 +499,45 @@ def slim_text(text, label=''):
     return t
 
 
+CODE_READ_TOOLS = frozenset({
+    'read', 'read_file', 'read_multiple_files', 'view_file',
+    'edit', 'write', 'write_to_file', 'apply_diff',
+    'replace_file_content', 'multi_replace_file_content',
+})
+_TRAIL_SPACE_RE = re.compile(r'[ \t]+$', re.M)
+
+
+def slim_tool_result(tool_name, text):
+    """按工具类型做无损瘦身，兼顾节省 64KB 预算与编辑工具精确匹配。
+
+    - 代码读/写工具（以及未知工具名）只剥离 ANSI 转义序列和内联 base64 图片，
+      完整保留缩进、空行、行尾空白、重复行与超长行，避免破坏 edit 的 exact match。
+    - 命令行/检索等工具输出还会统一换行、裁剪每行行尾空白、去 sourcemap 注释，
+      并在达到 SLIM_MIN 时走 slim_text 合并重复日志与压缩超长单行。
+    """
+    if os.environ.get('QUICK_SLIM') == '0' or not SLIM_ON or not text:
+        return text
+    tname = (tool_name or '').strip().lower()
+    if not tname or tname in CODE_READ_TOOLS:
+        t = text
+        if '\x1b' in t:
+            t = ANSI_RE.sub('', t)
+        if 'data:image/' in t:
+            t = DATA_IMG_RE.sub('[图片]', t)
+        return t
+    t = text.replace('\r\n', '\n')
+    if '\x1b' in t:
+        t = ANSI_RE.sub('', t)
+    if 'data:image/' in t:
+        t = DATA_IMG_RE.sub('[图片]', t)
+    if 'sourceMappingURL=' in t:
+        t = MAP_COMMENT_RE.sub('', t)
+    t = _TRAIL_SPACE_RE.sub('', t)
+    if len(t) >= SLIM_MIN:
+        t = slim_text(t, label=tname)
+    return t
+
+
 def tool_meta(messages):
     """Kilo returns bare tool results. Glue the file path back on, otherwise the
     model gets text blocks it cannot name and asks 'what am I supposed to change?'"""

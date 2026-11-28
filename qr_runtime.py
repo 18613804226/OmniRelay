@@ -962,6 +962,12 @@ class Handler(BaseHTTPRequestHandler):
         text_budget = max(4 * 1024, text_cap - nbytes(preamble))
         schemas = {t['name']: t['parameters'] for t in tools}
         arg_errors = []
+        call_meta = tool_meta(convo)
+
+        def slim_for_tool(m, body):
+            tid_ = m.get('tool_call_id') or ''
+            tname = m.get('name') or (call_meta.get(tid_) or {}).get('name') or ''
+            return slim_tool_result(tname, body)
 
         def assemble(continuation, budget):
             """按 runTurn 的算法拼这一轮要发的 user_message。continuation 为 None
@@ -1019,11 +1025,13 @@ class Handler(BaseHTTPRequestHandler):
             render_budget = max(4 * 1024, budget - inline_used)
             frame_cap = max(8 * 1024, text_cap - inline_used)
             if continuation is None:
-                text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=stats) + image_note
+                text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=stats,
+                                            tool_slimmer=slim_for_tool) + image_note
             else:
                 prefix = mg_reuse_prefix(continuation['entry'])
                 text = (prefix + mg_render_delta(continuation['delta'],
-                                                max_bytes=render_budget - nbytes(prefix), stats=stats)
+                                                max_bytes=render_budget - nbytes(prefix), stats=stats,
+                                                tool_slimmer=slim_for_tool)
                         + image_note)
             wire = (pre + '\n\n' + text) if pre else text
             if nbytes(wire) > frame_cap:

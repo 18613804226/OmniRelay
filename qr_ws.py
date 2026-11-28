@@ -465,6 +465,15 @@ def _warm_put(cfg, sid, ws):
     log('ws kept warm for this thread (%d socket(s) pooled)' % n_warm)
 
 
+PING_INTERVAL_S = float(os.environ.get('QUICK_PING_INTERVAL') or 25.0)
+
+
+def _send_ping(ws):
+    ws.send(encode_input({'type': 'ping',
+                          'payload': {'timestamp': int(time.time() * 1000)}}))
+    log('sent ping keepalive')
+
+
 def _stop_turn(ws, sid):
     """告诉服务端「这一轮别再跑了」。
 
@@ -558,13 +567,33 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
 
         started = time.time()
         deadline = started + TIMEOUT_MS / 1000.0
+        ping_interval = float(PING_INTERVAL_S)
+        next_ping = started + ping_interval if ping_interval > 0 else float('inf')
         while True:
-            rem = deadline - time.time()
+            now = time.time()
+            rem = deadline - now
             if rem <= 0:
                 _stop_turn(ws, sid)
                 raise RuntimeError('Quick chat timeout after %dms' % TIMEOUT_MS)
+            if ping_interval > 0 and now >= next_ping:
+                _send_ping(ws)
+                next_ping = time.time() + ping_interval
             if ws.sock:
-                ws.sock.settimeout(max(0.5, rem))
+                has_buffered = bool(getattr(ws, 'buf', b''))
+                if not has_buffered and hasattr(ws.sock, 'pending'):
+                    try:
+                        has_buffered = ws.sock.pending() > 0
+                    except Exception:
+                        has_buffered = False
+                if not has_buffered:
+                    wait_s = min(rem, max(0.05, next_ping - time.time())) if ping_interval > 0 else rem
+                    try:
+                        r, _, _ = select.select([ws.sock], [], [], wait_s)
+                    except (AttributeError, TypeError, ValueError, OSError):
+                        r = [ws.sock]
+                    if not r:
+                        continue
+                ws.sock.settimeout(max(0.5, deadline - time.time()))
             data = ws.recv_message()
             decoded = decode_output(data)
             if not decoded:
@@ -595,11 +624,16 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
             if ftype == 'error':
                 log('upstream_error=' + jdump(decoded)[:800])
                 detail = decoded.get('detail') or decoded.get('payload') or {}
-                if isinstance(detail, dict) and detail.get('code') == 'FrameTooLarge':
+                code = (detail.get('code') if isinstance(detail, dict) else None) or decoded.get('code') or ''
+                msg = (detail.get('message') if isinstance(detail, dict) else None) or decoded.get('message') or ''
+                if code == 'FrameTooLarge':
                     raise RuntimeError(
                         'Quick 拒收了这一条：消息超过 64 KB 单帧上限（本次 %d 字节），'
                         '根本没有发给模型。调低 QUICK_MAX_BYTES 或减少注入的文件。'
                         % len(prompt.encode('utf-8')))
+                if code or msg:
+                    raise RuntimeError('Quick upstream error (%s): %s'
+                                       % (code or 'error', msg or jdump(decoded)[:300]))
                 break
             if ftype == '_transport_rejected':
                 log('transport rejected; retrying once on a fresh socket (same thread)')
