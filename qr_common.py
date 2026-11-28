@@ -6,6 +6,7 @@ qr_runtime、qr_auth、qr_diagnostics 都从这里导入，避免运行时与凭
 互相 import。这里不放业务逻辑，只放跨模块共享的常量和状态。
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ import time
 import uuid
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 
 # --------------------------------------------------------------------------
@@ -444,7 +445,7 @@ def _opener():
     return _OPENER
 
 
-def http_post(url, body, headers, cfg):
+def http_post(url, body, headers, cfg, timeout=60):
     import urllib.request
     import urllib.error
     data = body if isinstance(body, bytes) else str(body).encode('utf-8')
@@ -454,7 +455,21 @@ def http_post(url, body, headers, cfg):
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with _opener().open(req, timeout=60) as resp:
+        with _opener().open(req, timeout=timeout) as resp:
+            return {'status': resp.status, 'body': resp.read().decode('utf-8', 'replace')}
+    except urllib.error.HTTPError as e:
+        return {'status': e.code, 'body': e.read().decode('utf-8', 'replace')}
+
+
+def http_get(url, headers, cfg, timeout=30):
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(url, method='GET')
+    req.add_header('Authorization', 'Bearer ' + (cfg.get('jwt') or cfg.get('token') or ''))
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with _opener().open(req, timeout=timeout) as resp:
             return {'status': resp.status, 'body': resp.read().decode('utf-8', 'replace')}
     except urllib.error.HTTPError as e:
         return {'status': e.code, 'body': e.read().decode('utf-8', 'replace')}
@@ -475,21 +490,114 @@ def parse_attachment_id(text):
     return m.group(0) if m else ''
 
 
+def parse_uploaded_path(text):
+    """解析 qbs-event files/upload 返回的云端工作区路径（body.path / body.files[0].path）。"""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return ''
+    if not isinstance(obj, dict):
+        return ''
+    ev = (obj.get('eventResponse') or {}).get('invokeAgentResponse')
+    if isinstance(ev, str):
+        try:
+            ev = json.loads(ev)
+        except Exception:
+            ev = None
+    api = ev
+    if isinstance(ev, dict) and ev.get('api_response') is not None:
+        api = ev['api_response']
+        if isinstance(api, str):
+            try:
+                api = json.loads(api)
+            except Exception:
+                api = {}
+    if isinstance(api, dict) and isinstance(api.get('status'), int) and not (200 <= api['status'] < 300):
+        raise RuntimeError('register attachment api_response status=%s' % api['status'])
+    body = None
+    for cand in (api, ev, obj):
+        if isinstance(cand, dict) and cand.get('body') is not None:
+            body = cand['body']
+            break
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except Exception:
+            body = None
+    if isinstance(body, dict):
+        if isinstance(body.get('path'), str) and body['path']:
+            return body['path']
+        files = body.get('files')
+        if isinstance(files, list) and files and isinstance(files[0], dict):
+            if isinstance(files[0].get('path'), str) and files[0]['path']:
+                return files[0]['path']
+    if isinstance(obj.get('path'), str) and obj['path']:
+        return obj['path']
+    return ''
+
+
+def inline_attachment(image):
+    return {
+        'type': 'image',
+        'name': image['name'],
+        'size': len(image['buffer']),
+        'mimeType': image['mime'],
+        'data': base64.b64encode(image['buffer']).decode('ascii'),
+    }
+
+
 def upload_attachment(image, cfg, session_id):
     if not cfg.get('jwt') and not cfg.get('token'):
         log('skip image upload: no jwt and no ws token available')
         return None
     buf = image['buffer']
-    url = (cfg['tenant'].rstrip('/') + '/integration/quick-work/upload-attachment?name=' +
-           quote(image['name']) + '&contentType=' + quote(image['mime']) +
-           '&contentLength=' + str(len(buf)))
+    base = cfg['tenant'].rstrip('/') + '/integration/quick-work/'
+    url = (base + 'upload-attachment?name=' + quote(image['name']) +
+           '&contentType=' + quote(image['mime']) + '&contentLength=' + str(len(buf)))
     log('uploading image %s bytes=%d' % (image['name'], len(buf)))
-    up = http_post(url, buf, {'Content-Type': image['mime']}, cfg)
+    up = http_post(url, buf, {
+        'Content-Type': 'application/octet-stream',
+        'x-amzn-qs-internal-trace-id': str(uuid.uuid4()),
+    }, cfg)
     log('upload status=%s body=%s' % (up['status'], up['body'][:300]))
+    if not (200 <= up['status'] < 300):
+        raise RuntimeError('upload-attachment HTTP %s: %s' % (up['status'], up['body'][:300]))
     attachment_id = parse_attachment_id(up['body'])
     if not attachment_id:
         raise RuntimeError('upload-attachment returned no attachmentId: ' + up['body'][:300])
 
+    # Step 2: 轮询 DLP 扫描状态，避免附件尚未就绪就被 user_message 引用
+    dlp_url = base + 'attachment-dlp-status?attachmentId=' + quote(attachment_id, safe='')
+    dlp_deadline = time.time() + 20.0
+    while time.time() < dlp_deadline:
+        dlp = http_get(dlp_url, {'x-amzn-qs-internal-trace-id': str(uuid.uuid4())}, cfg, timeout=15)
+        if dlp['status'] in (404, 405, 501):
+            log('attachment dlp-status unavailable (%s), continuing' % dlp['status'])
+            break
+        if 200 <= dlp['status'] < 300:
+            try:
+                dobj = json.loads(dlp['body'])
+            except Exception:
+                dobj = {}
+            job = str(dobj.get('dlpJobStatus') or dobj.get('status') or '').upper()
+            action = str(dobj.get('policyAction') or '').upper()
+            if job in ('COMPLETED', 'SKIPPED', 'NOT_APPLICABLE'):
+                if action and action != 'ALLOW':
+                    raise RuntimeError('attachment DLP blocked: ' + action)
+                log('attachment dlp ok status=%s action=%s' % (job, action or '-'))
+                break
+            if job in ('FAILED', 'ERROR'):
+                raise RuntimeError('attachment DLP failed: ' + dlp['body'][:200])
+        time.sleep(0.4)
+
+    # Step 3: 注册到会话工作区并取回服务端识别的云端 path
+    outpost_id = ''
+    for pair in urlsplit(cfg.get('url') or '').query.split('&'):
+        if pair.startswith('outpostId='):
+            outpost_id = unquote(pair[10:])
+            break
+    if not outpost_id:
+        outpost_id = str(uuid.uuid4())
     envelope = {
         'eventType': 'invokeAgent',
         'eventBody': {
@@ -497,21 +605,28 @@ def upload_attachment(image, cfg, session_id):
                 'path': 'files/upload/' + session_id,
                 'queryParams': {'_method': 'POST'},
                 'body': {'attachmentId': attachment_id},
+                'workingSessionId': str(uuid.uuid4()),
+                'outpostId': outpost_id,
             },
         },
     }
-    try:
-        reg = http_post(cfg['tenant'].rstrip('/') + '/integration/quick-work/qbs-event',
-                        jdump(envelope), {'Content-Type': 'application/json'}, cfg)
-        log('register attachment status=%s' % reg['status'])
-    except Exception as e:
-        log('register attachment failed: ' + str(e))
+    reg = http_post(base + 'qbs-event', jdump(envelope), {
+        'Content-Type': 'application/json',
+        'x-amzn-qs-internal-trace-id': str(uuid.uuid4()),
+    }, cfg)
+    if not (200 <= reg['status'] < 300):
+        raise RuntimeError('register attachment HTTP %s: %s' % (reg['status'], reg['body'][:300]))
+    cloud_path = parse_uploaded_path(reg['body'])
+    log('register attachment status=%s path=%s' % (reg['status'], cloud_path or '-'))
+    if not cloud_path:
+        raise RuntimeError('register attachment returned no path: ' + reg['body'][:300])
 
     return {
         'type': 'image',
         'name': image['name'],
         'size': len(buf),
         'mimeType': image['mime'],
+        'path': cloud_path,
         'attachmentId': attachment_id,
         'contentSha256': hashlib.sha256(buf).hexdigest(),
     }

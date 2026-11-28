@@ -310,8 +310,20 @@ def _turn_reset():
     _TL.blocked = False
     _TL.clipped = False
     _TL.usage = {}
+    _TL.reasoning = ''
+    _TL.on_reasoning = None
     LAST_BLOCKED['v'] = False
     LAST_CLIPPED['v'] = False
+
+
+def _set_reasoning_cb(fn):
+    _TL.on_reasoning = fn
+
+
+def _turn_reasoning():
+    if getattr(_TL, 'active', False):
+        return getattr(_TL, 'reasoning', '') or ''
+    return ''
 
 
 def _turn_blocked():
@@ -499,6 +511,7 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
     _TL.blocked = False
     _TL.clipped = False
     _TL.usage = {}
+    _TL.reasoning = ''
     host = urlsplit(cfg['url']).netloc
     log('ask start prompt_len=%d prompt_bytes=%d custom_bytes=%d attachments=%d host=%s sid=%s'
         % (len(prompt), len(prompt.encode('utf-8')), nbytes(custom),
@@ -648,6 +661,12 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
                 continue
             if ftype == 'message_start':
                 log('message_start ' + jdump(payload)[:400])
+            if ftype == 'thinking_delta' and isinstance(payload.get('delta'), str):
+                _TL.reasoning = (getattr(_TL, 'reasoning', '') or '') + payload['delta']
+                rcb = getattr(_TL, 'on_reasoning', None)
+                if callable(rcb):
+                    rcb(payload['delta'])
+                continue
             if ftype == 'text_delta' and isinstance(payload.get('delta'), str):
                 answer += payload['delta']
                 if on_delta:

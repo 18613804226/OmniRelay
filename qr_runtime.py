@@ -39,9 +39,10 @@ from qr_magpie import (_MgThreadDead, _js_json, _js_str, _js_true, _js_typeof,
                        _mg_env_num, _mg_last_assistant, _mg_no_fresh_retry,
                        _mg_sha256)
 from qr_ws import *  # noqa: F401,F403
-from qr_ws import (_TL, _WARM, _WARM_LOCK, _qs, _stop_turn, _turn_blocked,
-                   _turn_clipped, _turn_reset, _turn_usage, _warm_drain,
-                   _warm_drop, _warm_put, _warm_take, _ws_xor)
+from qr_ws import (_TL, _WARM, _WARM_LOCK, _qs, _set_reasoning_cb, _stop_turn,
+                   _turn_blocked, _turn_clipped, _turn_reasoning, _turn_reset,
+                   _turn_usage, _warm_drain, _warm_drop, _warm_put, _warm_take,
+                   _ws_xor)
 from qr_workspace import *  # noqa: F401,F403
 from qr_workspace import (_COMP_CACHE, _COMP_LOCK, _comp_cache_load,
                           _comp_cache_save, _ensure_workspace_from_messages)
@@ -751,6 +752,8 @@ class Handler(BaseHTTPRequestHandler):
             log('tool_calls parsed=0 visible_len=%d' % len(visible))
             return visible
 
+        reasoning_on = os.environ.get('QUICK_REASONING', '1') != '0'
+
         if payload.get('stream'):
             if not getattr(self, '_sse_started', False):
                 self._sse_start()
@@ -764,8 +767,22 @@ class Handler(BaseHTTPRequestHandler):
                                  'finish_reason': None}],
                 })
 
+            def on_reasoning(delta):
+                if not delta:
+                    return
+                self._sse({
+                    'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
+                    'choices': [{'index': 0, 'delta': {'role': 'assistant', 'reasoning_content': delta},
+                                 'finish_reason': None}],
+                })
+
             _turn_reset()
-            answer = ask_serial(ask_quick, prompt, on_delta, attachments, sid, 0, agent_mode)
+            if reasoning_on:
+                _set_reasoning_cb(on_reasoning)
+            try:
+                answer = ask_serial(ask_quick, prompt, on_delta, attachments, sid, 0, agent_mode)
+            finally:
+                _set_reasoning_cb(None)
             visible = translate(answer)
             # 这一轮算发过了，下一轮从这里接着发增量。
             commit_send(sid, hist_text, head_text)
@@ -807,6 +824,8 @@ class Handler(BaseHTTPRequestHandler):
         if not (visible or '').strip() and not _turn_blocked():
             forget_head(head_text)
         message = {'role': 'assistant', 'content': visible or None}
+        if reasoning_on and _turn_reasoning():
+            message['reasoning_content'] = _turn_reasoning()
         record_usage(len(prompt), len(visible or ''), model, mode, path, 200,
                      (time.time() - self._t0) * 1000)
         self._json(200, {
@@ -928,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
                 pre, names, turns = preamble, tool_names, spec_turns
                 delta_msgs = continuation['delta']
                 tid = continuation['entry']['threadId']
-            # 图片只发这一轮的（上游的 imageSlice），走中继已有的上传
+            # 小图直接内联进帧（零 HTTP 耗时）；放不下或大图走云端上传 + DLP + qbs-event 取 path
             found = extract_images(delta_msgs)
             uniq = []
             seen = set()
@@ -939,11 +958,23 @@ class Handler(BaseHTTPRequestHandler):
                 uniq.append(img)
             images = list(reversed(uniq))[-4:]
             attachments = []
+            inline_used = 0
+            to_upload = []
             if images:
                 images = [i for i in images if not img_sent_before(tid, i['sha'])]
+                inline_room = max(0, budget - 8 * 1024)
+                for image in images:
+                    b64_bytes = ((len(image['buffer']) + 2) // 3) * 4 + 256
+                    if len(image['buffer']) <= 24 * 1024 and inline_used + b64_bytes <= inline_room:
+                        attachments.append(inline_attachment(image))
+                        inline_used += b64_bytes
+                        img_mark_sent(tid, image['sha'])
+                    else:
+                        to_upload.append(image)
+            if to_upload:
                 try:
                     cfg = get_config_async(tid)
-                    for image in images:
+                    for image in to_upload:
                         try:
                             up = upload_attachment(image, cfg, tid)
                             if up:
@@ -956,17 +987,19 @@ class Handler(BaseHTTPRequestHandler):
             # 上游：没送到的张数 = 超出上限的 + 上传失败的
             not_delivered = max(0, len(uniq) - 4) + (len(images) - len(attachments))
             image_note = MG_IMAGE_NOTE % not_delivered if not_delivered else ''
+            render_budget = max(4 * 1024, budget - inline_used)
+            frame_cap = max(8 * 1024, text_cap - inline_used)
             if continuation is None:
-                text = mg_render_transcript(convo, '', max_bytes=budget, stats=stats) + image_note
+                text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=stats) + image_note
             else:
                 prefix = mg_reuse_prefix(continuation['entry'])
                 text = (prefix + mg_render_delta(continuation['delta'],
-                                                max_bytes=budget - nbytes(prefix), stats=stats)
+                                                max_bytes=render_budget - nbytes(prefix), stats=stats)
                         + image_note)
             wire = (pre + '\n\n' + text) if pre else text
-            if nbytes(wire) > text_cap:
+            if nbytes(wire) > frame_cap:
                 # 实在放不下：先扔工具协议，保住用户这条消息（上游原话：工具调用降级，回答不降级）
-                wire = text if nbytes(text) <= text_cap else mg_cap_text(text, text_cap)
+                wire = text if nbytes(text) <= frame_cap else mg_cap_text(text, frame_cap)
                 stats['truncated'] = True
             if not wire.strip():
                 wire = '(empty)'
@@ -997,6 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
         created = int(time.time())
         model = payload.get('model') or MODEL
         stream_live = bool(payload.get('stream')) and os.environ.get('QUICK_MAGPIE_STREAM', '1') != '0'
+        reasoning_on = os.environ.get('QUICK_REASONING', '1') != '0'
         sent_role = {'v': False}
 
         def role_chunk():
@@ -1023,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
         dropped_call = None
         parser = MgToolCallParser()
         sources = MgSourcesStripper()
-        live = {'delta_seen': False, 'sent_text': False}
+        live = {'delta_seen': False, 'sent_text': False, 'sent_any': False}
         streamed_raw_calls = []
 
         def reset_stream_state():
@@ -1038,6 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
             sources = MgSourcesStripper()
             live['delta_seen'] = False
             live['sent_text'] = False
+            live['sent_any'] = False
             streamed_raw_calls = []
 
         def on_delta(d):
@@ -1053,14 +1088,29 @@ class Handler(BaseHTTPRequestHandler):
                     chunk({'content': vis})
                     state_text += vis
                     live['sent_text'] = True
+                    live['sent_any'] = True
             if r['calls']:
                 streamed_raw_calls.extend(r['calls'])
 
+        def on_reasoning(d):
+            if not d:
+                return
+            if not getattr(self, '_sse_started', False):
+                self._sse_start()
+            role_chunk()
+            chunk({'reasoning_content': d})
+            live['sent_any'] = True
+
         def run_turn():
             _turn_reset()
-            return ask_serial(ask_quick, turn['wire'], on_delta if stream_live else None,
-                              turn['attachments'], turn['thread_id'], 0, agent_mode,
-                              custom=custom_prompt, system=system_text, salvage=salvage)
+            if stream_live and reasoning_on:
+                _set_reasoning_cb(on_reasoning)
+            try:
+                return ask_serial(ask_quick, turn['wire'], on_delta if stream_live else None,
+                                  turn['attachments'], turn['thread_id'], 0, agent_mode,
+                                  custom=custom_prompt, system=system_text, salvage=salvage)
+            finally:
+                _set_reasoning_cb(None)
 
         def restore_taken():
             for k, e in taken:
@@ -1072,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
             if reused and not answer.strip() and not salvage['calls'] and not _turn_blocked():
                 raise _MgThreadDead('empty answer')
         except Exception as e:
-            if not reused or _mg_no_fresh_retry(e) or live['sent_text']:
+            if not reused or _mg_no_fresh_retry(e) or live['sent_any']:
                 # 这一轮没成：把取走的会话项放回去，否则一次 5xx 就把整段对话的 thread 丢了
                 restore_taken()
                 raise
@@ -1093,15 +1143,20 @@ class Handler(BaseHTTPRequestHandler):
         last_user = next((mg_text_of(m.get('content')) for m in reversed(convo)
                           if m.get('role') == 'user'), '')
         retried = False
-        if (_turn_blocked() and not live['sent_text'] and last_user.strip()
+        if (_turn_blocked() and not live['sent_any'] and last_user.strip()
                 and nbytes(turn['preamble']) and nbytes(turn['wire']) > nbytes(last_user) + 200):
             log('guardrail retry: transcript only (no tool preamble)')
             salvage = new_salvage()
             reset_stream_state()
             _turn_reset()
-            answer = ask_serial(ask_quick, turn['text'], on_delta if stream_live else None,
-                                turn['attachments'], turn['thread_id'], 0, agent_mode,
-                                custom=custom_prompt, system=system_text, salvage=salvage)
+            if stream_live and reasoning_on:
+                _set_reasoning_cb(on_reasoning)
+            try:
+                answer = ask_serial(ask_quick, turn['text'], on_delta if stream_live else None,
+                                    turn['attachments'], turn['thread_id'], 0, agent_mode,
+                                    custom=custom_prompt, system=system_text, salvage=salvage)
+            finally:
+                _set_reasoning_cb(None)
             retried = True
             if _turn_blocked():
                 log('guardrail retry also blocked')
@@ -1256,6 +1311,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         message = {'role': 'assistant', 'content': state_text}
+        if reasoning_on and _turn_reasoning():
+            message['reasoning_content'] = _turn_reasoning()
         if tool_calls:
             message['tool_calls'] = tool_calls
         record_usage(prompt_len, len(state_text), model, mode, path, 200,
@@ -1269,16 +1326,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _agent_mode_for(payload):
-    """请求里的 model 透传成 Quick 的 agent_mode（smart / balance 等）。回显名
-    quick-client 不是真模式，落到 QUICK_AGENT_MODE / balance 的默认值。
-    关键：把 smart 强制重定向到 balance，避免走设备代理通道（会导致 outpost 离线、
-    图片不可见、身份校验更严）。"""
+    """请求里的 model 透传成 Quick 的 agent_mode（smart / balanced / fast 等）。
+    回显名 quick-client 不是真模式，落到 QUICK_AGENT_MODE / smart 的默认值。"""
     req_mode = str(payload.get('model') or '').strip()
-    if req_mode == 'smart':
-        return 'balance'
     if req_mode and req_mode != MODEL:
         return req_mode
-    return os.environ.get('QUICK_AGENT_MODE') or 'balance'
+    return os.environ.get('QUICK_AGENT_MODE') or 'smart'
 
 
 

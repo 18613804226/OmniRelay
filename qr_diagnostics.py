@@ -516,6 +516,95 @@ def selftest():
         evs3 = sse_events_of(hs3.wfile.getvalue())
         txt3 = ''.join((e['choices'][0].get('delta') or {}).get('content', '') for e in evs3)
         check('magpie stream handles text_complete-only upstream', txt3 == '整段返回')
+
+        # thinking_delta -> reasoning_content 实时流式转发（不混入正文或工具）
+        hs4 = FakeStreamHandler()
+
+        def fake_reason_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
+                            agent_mode='', custom='', system=None, salvage=None):
+            _qp._TL.active = True
+            rcb = getattr(_qp._TL, 'on_reasoning', None)
+            if callable(rcb):
+                rcb('思考中')
+            if on_delta:
+                on_delta('正文')
+            return '正文'
+
+        _qp.ask_quick = fake_reason_ask
+        hs4._chat_magpie({'model': 'quick-client', 'stream': True, 'messages': [sysm, {'role': 'user', 'content': '推理测试'}], 'tools': e2e_raw},
+                         '/v1/chat/completions', [sysm, {'role': 'user', 'content': '推理测试'}], e2e_tools, 'auto')
+        evs4 = sse_events_of(hs4.wfile.getvalue())
+        r_idx = next((i for i, e in enumerate(evs4) if (e['choices'][0].get('delta') or {}).get('reasoning_content') == '思考中'), -1)
+        c_idx = next((i for i, e in enumerate(evs4) if (e['choices'][0].get('delta') or {}).get('content') == '正文'), -1)
+        check('magpie stream forwards thinking_delta as reasoning_content before content',
+              0 <= r_idx < c_idx)
+
+        # ---- 图片云端上传（DLP + qbs-event path + inline_attachment）与 _agent_mode_for ----
+        import qr_common as _cm
+        check('parse_uploaded_path reads nested api_response json',
+              _cm.parse_uploaded_path(json.dumps({
+                  'eventResponse': {'invokeAgentResponse': json.dumps({
+                      'api_response': json.dumps({'status': 200, 'body': json.dumps({'files': [{'path': '/data/s3files/a.png'}]})})
+                  })}
+              })) == '/data/s3files/a.png')
+        bad_status_err = False
+        try:
+            _cm.parse_uploaded_path(json.dumps({
+                'eventResponse': {'invokeAgentResponse': {'api_response': {'status': 500, 'body': {}}}}
+            }))
+        except RuntimeError:
+            bad_status_err = True
+        check('parse_uploaded_path raises on non-2xx api_response status', bad_status_err)
+
+        saved_http = (_cm.http_post, _cm.http_get)
+        http_calls = []
+        dlp_polls = [
+            {'status': 200, 'body': '{"dlpJobStatus":"IN_PROGRESS"}'},
+            {'status': 200, 'body': '{"dlpJobStatus":"COMPLETED","policyAction":"ALLOW"}'},
+        ]
+
+        def fake_post(url, body, headers, cfg, timeout=60):
+            http_calls.append(('POST', url, body, headers))
+            if 'upload-attachment' in url:
+                return {'status': 200, 'body': '{"attachmentId":"11111111-2222-3333-4444-555555555555"}'}
+            return {'status': 200, 'body': json.dumps({'eventResponse': {'invokeAgentResponse': {
+                'api_response': {'status': 200, 'body': {'path': '/data/s3files/u/img.png'}}
+            }}})}
+
+        def fake_get(url, headers, cfg, timeout=30):
+            http_calls.append(('GET', url, headers))
+            return dlp_polls.pop(0)
+
+        try:
+            _cm.http_post = fake_post
+            _cm.http_get = fake_get
+            up_att = _cm.upload_attachment(
+                {'name': 'a.png', 'mime': 'image/png', 'buffer': b'PNGDATA'},
+                {'tenant': 'https://example.quick', 'jwt': 'tok', 'url': 'wss://example.quick/ws'},
+                'sid-123')
+            qbs_body = json.loads(http_calls[-1][2])['eventBody']['invokeAgent']
+            check('upload_attachment completes 4-step flow and returns cloud path',
+                  len(http_calls) == 4
+                  and up_att['path'] == '/data/s3files/u/img.png'
+                  and bool(qbs_body.get('outpostId'))
+                  and bool(qbs_body.get('workingSessionId')))
+        finally:
+            _cm.http_post, _cm.http_get = saved_http
+
+        inl = _cm.inline_attachment({'name': 's.png', 'mime': 'image/png', 'buffer': b'abc'})
+        check('inline_attachment encodes base64 data',
+              inl['data'] == base64.b64encode(b'abc').decode('ascii') and inl['mimeType'] == 'image/png')
+
+        old_am = os.environ.get('QUICK_AGENT_MODE')
+        try:
+            os.environ.pop('QUICK_AGENT_MODE', None)
+            check('_agent_mode_for preserves smart and balanced and defaults quick-client to smart',
+                  _qp._agent_mode_for({'model': 'smart'}) == 'smart'
+                  and _qp._agent_mode_for({'model': 'balanced'}) == 'balanced'
+                  and _qp._agent_mode_for({'model': 'quick-client'}) == 'smart')
+        finally:
+            if old_am is not None:
+                os.environ['QUICK_AGENT_MODE'] = old_am
     finally:
         for k, v in saved.items():
             setattr(_qp, k, v)
