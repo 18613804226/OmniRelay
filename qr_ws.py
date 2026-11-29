@@ -667,12 +667,15 @@ def ask_quick(prompt, on_delta=None, attachments=None, session_id=None, attempt=
                     if tid_:
                         salvage['pending'].discard(tid_)
                     canon = salvage['canon'](payload.get('tool_name'))
-                    if (canon and not (tid_ and tid_ in salvage['ids'])
-                            and isinstance(payload.get('arguments'), dict)):
+                    args_obj = payload.get('arguments')
+                    args_str = _js_json(args_obj) if isinstance(args_obj, dict) else ''
+                    is_cloud_att = ('attached_files/' in args_str or '/data/s3files/' in args_str)
+                    if (canon and not is_cloud_att and not (tid_ and tid_ in salvage['ids'])
+                            and isinstance(args_obj, dict)):
                         if tid_:
                             salvage['ids'].add(tid_)
                         salvage['calls'].append({'name': canon,
-                                                 'arguments': _js_json(payload['arguments'])})
+                                                 'arguments': args_str})
                         log('salvaged native client tool call: %s' % canon)
                 elif ftype == 'tool_result' and payload.get('tool_id') in salvage['ids']:
                     if not salvage['pending']:

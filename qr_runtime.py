@@ -36,8 +36,8 @@ from qr_auth import (AUTO_TOKEN, auth_report, get_config, get_config_async,
                      jwt_minutes, token_minutes, tokenrefresh, tokendebug)
 from qr_magpie import *  # noqa: F401,F403
 from qr_magpie import (_MgThreadDead, _js_json, _js_str, _js_true, _js_typeof,
-                       _mg_env_num, _mg_last_assistant, _mg_no_fresh_retry,
-                       _mg_sha256)
+                       _mg_env_num, _mg_is_tool, _mg_last_assistant,
+                       _mg_no_fresh_retry, _mg_sha256, _mg_tool_head)
 from qr_ws import *  # noqa: F401,F403
 from qr_ws import (_TL, _WARM, _WARM_LOCK, _qs, _set_reasoning_cb, _stop_turn,
                    _turn_blocked, _turn_clipped, _turn_reasoning, _turn_reset,
@@ -963,11 +963,56 @@ class Handler(BaseHTTPRequestHandler):
         schemas = {t['name']: t['parameters'] for t in tools}
         arg_errors = []
         call_meta = tool_meta(convo)
+        text_attach_on = (os.environ.get('QUICK_TEXT_ATTACH', '1') != '0'
+                          and not env_flag('QUICK_DIRECT_CHAT', False))
+        text_attach_max = int(os.environ.get('QUICK_TEXT_ATTACH_MAX') or 2 * 1024 * 1024)
 
         def slim_for_tool(m, body):
             tid_ = m.get('tool_call_id') or ''
             tname = m.get('name') or (call_meta.get(tid_) or {}).get('name') or ''
             return slim_tool_result(tname, body)
+
+        def _build_text_attach_stub(att, full_bytes, delta_msgs, continuation, room_bytes):
+            scope_desc = ('full conversation transcript' if continuation is None
+                          else 'latest turn delta (tool outputs and messages)')
+            kb = max(1, (full_bytes + 1023) // 1024)
+            lines = [
+                '[Context too large for a single 64 KB message frame — attached as cloud text file]',
+                '- Attachment: %s (~%d KB, %d bytes)' % (att['name'], kb, full_bytes),
+                '- Cloud path: %s' % att['path'],
+                '- Contents: %s' % scope_desc,
+                '- IMPORTANT: Before answering or invoking any client tool, read the entire attached '
+                'file completely using your built-in file reader (if a read is truncated, keep reading '
+                'with offset until EOF).',
+                '- NEVER invoke client tools (read/edit/write/bash/grep/glob) on /attached_files/ or '
+                '/data/s3files/ — those live in the Quick cloud workspace, not on the user machine.',
+            ]
+            tool_items = []
+            last_user_msg = ''
+            for dm in (delta_msgs or []):
+                if _mg_is_tool(dm):
+                    raw_b = mg_text_of(dm.get('content'))
+                    tkb = max(1, (nbytes(raw_b) + 1023) // 1024)
+                    tool_items.append('  - %s (~%d KB)' % (_mg_tool_head(dm), tkb))
+                elif mg_canon_role(dm.get('role')) == 'user':
+                    ut = mg_text_of(dm.get('content')).strip()
+                    if ut:
+                        last_user_msg = ut
+            if tool_items:
+                lines.append('- Tool results included in attachment (%d):' % len(tool_items))
+                lines.extend(tool_items[:20])
+                if len(tool_items) > 20:
+                    lines.append('  - ... and %d more' % (len(tool_items) - 20))
+            head = '\n'.join(lines)
+            if last_user_msg:
+                u_budget = min(4096, max(512, room_bytes - nbytes(head) - 64))
+                preview = mg_cap_middle(last_user_msg, u_budget) if nbytes(last_user_msg) > u_budget else last_user_msg
+                stub = head + '\n\n[Latest user message]\n' + preview
+            else:
+                stub = head
+            if room_bytes > 512 and nbytes(stub) > room_bytes:
+                stub = mg_cap_middle(stub, room_bytes)
+            return stub
 
         def assemble(continuation, budget):
             """按 runTurn 的算法拼这一轮要发的 user_message。continuation 为 None
@@ -1006,12 +1051,13 @@ class Handler(BaseHTTPRequestHandler):
                         img_mark_sent(tid, image['sha'])
                     else:
                         to_upload.append(image)
+            cfg_cached = None
             if to_upload:
                 try:
-                    cfg = get_config_async(tid)
+                    cfg_cached = get_config_async(tid)
                     for image in to_upload:
                         try:
-                            up = upload_attachment(image, cfg, tid)
+                            up = upload_attachment(image, cfg_cached, tid)
                             if up:
                                 attachments.append(up)
                                 img_mark_sent(tid, image['sha'])
@@ -1019,20 +1065,57 @@ class Handler(BaseHTTPRequestHandler):
                             log('image upload failed: ' + str(e))
                 except Exception as e:
                     log('image upload skipped: ' + str(e))
+            img_att_count = len(attachments)
             # 上游：没送到的张数 = 超出上限的 + 上传失败的
-            not_delivered = max(0, len(uniq) - 4) + (len(images) - len(attachments))
+            not_delivered = max(0, len(uniq) - 4) + (len(images) - img_att_count)
             image_note = MG_IMAGE_NOTE % not_delivered if not_delivered else ''
             render_budget = max(4 * 1024, budget - inline_used)
             frame_cap = max(8 * 1024, text_cap - inline_used)
+            render_stats = {'truncated': False}
+            prefix = ''
             if continuation is None:
-                text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=stats,
+                text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=render_stats,
                                             tool_slimmer=slim_for_tool) + image_note
             else:
                 prefix = mg_reuse_prefix(continuation['entry'])
                 text = (prefix + mg_render_delta(continuation['delta'],
-                                                max_bytes=render_budget - nbytes(prefix), stats=stats,
+                                                max_bytes=render_budget - nbytes(prefix), stats=render_stats,
                                                 tool_slimmer=slim_for_tool)
                         + image_note)
+            wire_candidate = (pre + '\n\n' + text) if pre else text
+            text_att_count = 0
+            if text_attach_on and (render_stats['truncated'] or nbytes(wire_candidate) > frame_cap):
+                full_stats = {'truncated': False}
+                if continuation is None:
+                    full_text = mg_render_transcript(convo, '', max_bytes=text_attach_max, stats=full_stats,
+                                                     tool_slimmer=slim_for_tool) + image_note
+                else:
+                    full_text = (prefix + mg_render_delta(continuation['delta'],
+                                                          max_bytes=max(4 * 1024, text_attach_max - nbytes(prefix)),
+                                                          stats=full_stats, tool_slimmer=slim_for_tool)
+                                 + image_note)
+                need_attach = (nbytes(full_text) > nbytes(text) + 256) or (nbytes(wire_candidate) > frame_cap)
+                if need_attach:
+                    try:
+                        full_buf = full_text.encode('utf-8')
+                        cfg_att = cfg_cached or get_config_async(tid)
+                        att_name = 'context-%s.txt' % uuid.uuid4().hex[:6]
+                        up = upload_attachment(
+                            {'name': att_name, 'mime': 'text/plain', 'type': 'file', 'buffer': full_buf},
+                            cfg_att, tid,
+                        )
+                        if up:
+                            attachments.append(up)
+                            text_att_count += 1
+                            text = _build_text_attach_stub(up, len(full_buf), delta_msgs,
+                                                           continuation, render_budget) + image_note
+                            render_stats['truncated'] = bool(full_stats['truncated'])
+                            log('text overflow uploaded as %s (%dB -> stub %dB)'
+                                % (up['name'], len(full_buf), nbytes(text)))
+                    except Exception as e:
+                        log('text attachment upload failed, falling back to inline truncation: ' + str(e))
+            if render_stats['truncated']:
+                stats['truncated'] = True
             wire = (pre + '\n\n' + text) if pre else text
             if nbytes(wire) > frame_cap:
                 # 实在放不下：先扔工具协议，保住用户这条消息（上游原话：工具调用降级，回答不降级）
@@ -1040,9 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
                 stats['truncated'] = True
             if not wire.strip():
                 wire = '(empty)'
-            log('magpie turn: reused=%s preamble=%dB text=%dB wire=%dB images=%d/%d thread=%s'
+            log('magpie turn: reused=%s preamble=%dB text=%dB wire=%dB images=%d/%d text_att=%d thread=%s'
                 % (continuation is not None, nbytes(pre), nbytes(text), nbytes(wire),
-                   len(attachments), len(uniq), tid[:8]))
+                   img_att_count, len(uniq), text_att_count, tid[:8]))
             return {'thread_id': tid, 'preamble': pre, 'tool_names': names, 'spec_turns': turns,
                     'attachments': attachments, 'text': text, 'wire': wire}
 

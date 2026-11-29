@@ -548,13 +548,14 @@ def inline_attachment(image):
 
 def upload_attachment(image, cfg, session_id):
     if not cfg.get('jwt') and not cfg.get('token'):
-        log('skip image upload: no jwt and no ws token available')
+        log('skip attachment upload: no jwt and no ws token available')
         return None
     buf = image['buffer']
+    att_type = image.get('type') or ('image' if str(image.get('mime') or '').startswith('image/') else 'file')
     base = cfg['tenant'].rstrip('/') + '/integration/quick-work/'
     url = (base + 'upload-attachment?name=' + quote(image['name']) +
            '&contentType=' + quote(image['mime']) + '&contentLength=' + str(len(buf)))
-    log('uploading image %s bytes=%d' % (image['name'], len(buf)))
+    log('uploading %s %s bytes=%d' % (att_type, image['name'], len(buf)))
     up = http_post(url, buf, {
         'Content-Type': 'application/octet-stream',
         'x-amzn-qs-internal-trace-id': str(uuid.uuid4()),
@@ -622,7 +623,7 @@ def upload_attachment(image, cfg, session_id):
         raise RuntimeError('register attachment returned no path: ' + reg['body'][:300])
 
     return {
-        'type': 'image',
+        'type': att_type,
         'name': image['name'],
         'size': len(buf),
         'mimeType': image['mime'],

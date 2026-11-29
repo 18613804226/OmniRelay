@@ -309,7 +309,7 @@ def selftest():
 
     def fake_ask(prompt, on_delta=None, attachments=None, session_id=None, attempt=0,
                  agent_mode='', custom='', system=None, salvage=None):
-        sent.append({'text': prompt, 'custom': custom, 'sid': session_id})
+        sent.append({'text': prompt, 'custom': custom, 'sid': session_id, 'attachments': attachments})
         step = script.pop(0)
         if isinstance(step, Exception):
             raise step
@@ -431,6 +431,88 @@ def selftest():
               len(sp) == 1 and sp[0]['sid'] == sz[0]['sid']
               and sp[0]['text'].startswith('[Client tool calling — reminder]'),
               repr(sp[0]['text'][:120]))
+
+        # ---- 超长文本转云端 txt 附件 & 失败降级 ----
+        saved_att = (_qp.upload_attachment, _qp.get_config_async)
+        uploaded_txt = []
+        fail_txt_upload = {'v': False}
+
+        def mock_cfg_att(sid=None):
+            return {'tenant': 'https://example.quick', 'jwt': 'tok', 'url': 'wss://example.quick/ws'}
+
+        def mock_up_att(item, cfg, sid):
+            if fail_txt_upload['v']:
+                raise RuntimeError('upload down')
+            uploaded_txt.append(dict(item))
+            return {
+                'type': item.get('type') or 'file',
+                'name': item['name'],
+                'size': len(item['buffer']),
+                'mimeType': item['mime'],
+                'path': '/data/s3files/u/sessions/%s/workspace/attached_files/%s' % (sid, item['name']),
+                'attachmentId': 'att-txt-1',
+                'contentSha256': '00',
+            }
+
+        try:
+            import io as _io_att
+
+            class StreamCapHandler(Handler):
+                def __init__(self):
+                    self.wfile = _io_att.BytesIO()
+                    self._t0 = time.time()
+                    self._sse_started = False
+                    self.close_connection = False
+                    self.seen_mid_stream = 0
+
+                def send_response(self, code, message=None):
+                    pass
+
+                def send_header(self, keyword, value):
+                    pass
+
+                def end_headers(self):
+                    pass
+
+                def _json(self, status, obj):
+                    pass
+
+            def stream_turn(messages):
+                sent.clear()
+                sh = StreamCapHandler()
+                sh._chat_magpie({'model': 'quick-client', 'messages': messages,
+                                 'tools': e2e_raw, 'stream': True},
+                                '/v1/chat/completions', messages, e2e_tools, 'auto')
+                return sh.wfile.getvalue().decode('utf-8', 'replace'), list(sent)
+
+            _qp.get_config_async = mock_cfg_att
+            _qp.upload_attachment = mock_up_att
+            ubig = {'role': 'user', 'content': '分析超长输出'}
+            script[:] = ['查一下' + call('read', {'filePath': 'big.log'})]
+            mb, _fb, _sb = turn([sysm, ubig])
+            big_out = 'LINE_' + ('0123456789abcdef' * 5000)
+            script[:] = ['分析完成']
+            raw_att, s_att = stream_turn([sysm, ubig, echo(mb), result(mb, 0, big_out)])
+            check('magpie offloads >64KB tool output to cloud text/plain attachment',
+                  len(uploaded_txt) == 1
+                  and uploaded_txt[0]['mime'] == 'text/plain'
+                  and uploaded_txt[0]['type'] == 'file'
+                  and len(uploaded_txt[0]['buffer']) > 75000
+                  and len(s_att[0]['attachments'] or []) == 1
+                  and s_att[0]['attachments'][0]['type'] == 'file'
+                  and nbytes(s_att[0]['text']) <= 60000
+                  and uploaded_txt[0]['name'] in s_att[0]['text']
+                  and MG_TRUNCATED_NOTE not in raw_att)
+
+            fail_txt_upload['v'] = True
+            script[:] = ['降级完成']
+            raw_fb, s_fb = stream_turn([sysm, {'role': 'user', 'content': '长消息\n' + big_out}])
+            check('magpie falls back to inline truncation when text attachment upload fails',
+                  nbytes(s_fb[0]['text']) <= 60000
+                  and not (s_fb[0]['attachments'] or [])
+                  and MG_TRUNCATED_NOTE in raw_fb)
+        finally:
+            _qp.upload_attachment, _qp.get_config_async = saved_att
 
         # ---- Phase 2: _chat_magpie 真流式输出 + 安全重试 ----
         import io as _io
@@ -586,8 +668,18 @@ def selftest():
             check('upload_attachment completes 4-step flow and returns cloud path',
                   len(http_calls) == 4
                   and up_att['path'] == '/data/s3files/u/img.png'
+                  and up_att['type'] == 'image'
                   and bool(qbs_body.get('outpostId'))
                   and bool(qbs_body.get('workingSessionId')))
+            dlp_polls.append({'status': 200, 'body': '{"dlpJobStatus":"COMPLETED","policyAction":"ALLOW"}'})
+            up_txt = _cm.upload_attachment(
+                {'name': 'ctx.txt', 'mime': 'text/plain', 'type': 'file', 'buffer': b'TEXTDATA'},
+                {'tenant': 'https://example.quick', 'jwt': 'tok', 'url': 'wss://example.quick/ws'},
+                'sid-123')
+            check('upload_attachment returns type=file for text/plain',
+                  up_txt['type'] == 'file'
+                  and up_txt['mimeType'] == 'text/plain'
+                  and up_txt['path'] == '/data/s3files/u/img.png')
         finally:
             _cm.http_post, _cm.http_get = saved_http
 
@@ -761,6 +853,43 @@ def selftest():
                   and 'IDLE_TIMEOUT' in str(raised_err)
                   and '95 seconds' in str(raised_err)
                   and _qp._mg_no_fresh_retry(raised_err))
+
+            # 验证云端附件路径上的 read 不会被 salvage 误抢救为客户端工具调用
+            _salv_calls = []
+            salvage_cfg = {
+                'canon': lambda n: n if n in ('read', 'bash') else None,
+                'calls': _salv_calls,
+                'pending': set(),
+                'ids': set(),
+            }
+            stopped.clear()
+
+            class SalvageAttFakeWS(MockWS):
+                def __init__(self, url, timeout_s):
+                    super().__init__()
+                    t_start = json.dumps({'type': 'tool_start', 'payload': {'tool_id': 'ts1', 'tool_name': 'read'}}).encode()
+                    t_args = json.dumps({'type': 'tool_arguments', 'payload': {
+                        'tool_id': 'ts1', 'tool_name': 'read',
+                        'arguments': {'filePath': '/data/s3files/u/sessions/s1/workspace/attached_files/context-abc.txt'},
+                    }}).encode()
+                    t_res = json.dumps({'type': 'tool_result', 'payload': {'tool_id': 'ts1', 'content': 'ok'}}).encode()
+                    t_done = json.dumps({'type': 'text_complete', 'payload': {'text': 'done'}}).encode()
+                    self._frames = [
+                        b'{"payload":"' + base64.b64encode(b'{"type":"session_established","payload":{}}') + b'"}',
+                        b'{"payload":"' + base64.b64encode(t_start) + b'"}',
+                        b'{"payload":"' + base64.b64encode(t_args) + b'"}',
+                        b'{"payload":"' + base64.b64encode(t_res) + b'"}',
+                        b'{"payload":"' + base64.b64encode(t_done) + b'"}',
+                    ]
+
+                def recv_message(self):
+                    return self._frames.pop(0)
+
+            _qws.WSClient = SalvageAttFakeWS
+            _qws.PING_INTERVAL_S = 25.0
+            salv_ans = _qws.ask_quick('read attached', session_id='sid-salv-att', salvage=salvage_cfg)
+            check('salvage ignores Quick internal reads of cloud /attached_files/',
+                  salv_ans == 'done' and _salv_calls == [] and stopped == [])
         finally:
             (_qws.WSClient, _qws.get_config_async, _qws._stop_turn,
              _qws._warm_take, _qws._warm_put, _qws._warm_drop, _qws.PING_INTERVAL_S) = _qws_saved

@@ -44,7 +44,8 @@ TOGGLES = [
     ('QUICK_AUTO_TOKEN', '自动凭据', '凭据管理器读令牌', True),
     ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手', False),
     ('QUICK_REASONING', '转发思考过程', '流式输出 reasoning_content', True),
-    ('QUICK_DIRECT_CHAT', '直聊模式', '关闭才看得到截图附件（开启更简短）', False),
+    ('QUICK_TEXT_ATTACH', '超长文本走附件', '超 64KB 自动上传 txt 附件免截断', True),
+    ('QUICK_DIRECT_CHAT', '直聊模式', '关闭才看得到截图/文本附件（开启更简短）', False),
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
 DEFAULTS.update({k: d for k, _, _, d in TOGGLES})
