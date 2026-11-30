@@ -380,9 +380,39 @@ python quick_proxy.py --server
 # 1. 安装 PyInstaller（界面窗口还需要 pywebview + pythonnet）
 pip install --upgrade pyinstaller pywebview pythonnet
 
-# 2. 打包一体化单文件 OmniRelay.exe（图标要写绝对路径）
-python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath dist --workpath build --specpath build quick_proxy.py
+# 2. 生成 Windows 版本属性文件
+python scripts\make_version_info.py --out "$PWD\build\version_info.txt"
+
+# 3. 打包一体化单文件 OmniRelay.exe（图标和版本文件要写绝对路径）
+python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --version-file "$PWD\build\version_info.txt" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath "$PWD\dist" --workpath "$PWD\build" --specpath "$PWD\build" "$PWD\quick_proxy.py"
 ```
+
+### 🚀 版本管理与自动发版
+
+- **统一版本号**：`qr_common.py` 里的 `APP_VERSION`（当前 `0.0.20`）会自动同步到界面标题与徽章、`quick_proxy.py --version` 输出以及 Windows `.exe` 文件属性。
+- **GitHub Actions 自动发版**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：推送 `v*` 标签后自动在 Windows runner 编译 `OmniRelay.exe`、校验 `ProductVersion`、生成 `.sha256` 并发布到 **GitHub Releases**：
+
+```bash
+# 1. 提交并推送代码
+git add .
+git commit -m "release: v0.0.20"
+git push
+
+# 2. 打标签并推送触发自动发版
+git tag v0.0.20
+git push origin v0.0.20
+```
+
+如需对同一版本号重新打包，可删掉旧标签后重推：
+
+```bash
+git tag -d v0.0.20
+git push origin :refs/tags/v0.0.20
+git tag v0.0.20
+git push origin v0.0.20
+```
+
+如只想试打一次包而不发布 Release，可在 GitHub 仓库的 **Actions → Release OmniRelay.exe → Run workflow** 手动触发，在运行结果的 **Artifacts** 下载。
 
 ---
 
