@@ -64,7 +64,7 @@ def grab(text, key):
         return raw.replace('\\n', '\n').replace('\\/', '/').replace('\\"', '"')
 
 
-LAST_GOOD_CFG = {'tenant': '', 'wsPath': '', 'jwt': ''}
+LAST_GOOD_CFG = {'tenant': '', 'wsPath': '', 'jwt': '', 'jwtFromCred': False}
 
 
 def get_config(sid=None):
@@ -74,6 +74,7 @@ def get_config(sid=None):
     tenant = grab(capture, 'tenantUrl') or grab(auth, 'tenantUrl')
     ws_path = grab(capture, 'wsConnectPath') or grab(auth, 'wsConnectPath')
     jwt = grab(capture, 'jwt') or grab(auth, 'jwt')
+    jwt_from_cred = False
     ws_host = grab(capture, 'wsHost') or grab(auth, 'wsHost')
 
     if not ws_host:
@@ -87,7 +88,9 @@ def get_config(sid=None):
         log('auth incomplete; reusing last good config')
         tenant = tenant or LAST_GOOD_CFG['tenant']
         ws_path = ws_path or LAST_GOOD_CFG['wsPath']
-        jwt = jwt or LAST_GOOD_CFG['jwt']
+        if not jwt and LAST_GOOD_CFG['jwt']:
+            jwt = LAST_GOOD_CFG['jwt']
+            jwt_from_cred = bool(LAST_GOOD_CFG.get('jwtFromCred'))
 
     # 没抓过包也能连：凭据管理器里存着 tenant_url 和能续期的 access token，
     # wsConnectPath 是固定路径，URL 整个可以拼出来。只有这条路也不通时，
@@ -139,49 +142,55 @@ def get_config(sid=None):
     # 合成的 URL 上没有 token 参数：直接把凭据管理器里那张塞进去，并补上
     # surfaceType（没有它服务端在 HTTP 握手阶段就 401）。outpostId 不需要，
     # session_connect 里给空默认值就能过。
-    if AUTO_TOKEN and 'token=' not in url:
-        fresh = _fresh_token()
-        if fresh:
-            if 'surfaceType=' not in url:
-                sep2 = '&' if '?' in url else '?'
-                url = url + sep2 + 'surfaceType=QUICK_WORK_DESKTOP_WINDOWS'
-            sep2 = '&' if '?' in url else '?'
-            url = url + sep2 + 'token=' + quote(fresh, safe='')
-            if _TOKEN_SEEN.get('v') != fresh:
-                _TOKEN_SEEN['v'] = fresh
-                log('token: %s… from the credential store, url synthesized (%d chars)'
-                    % (fresh[:10], len(fresh)))
-            jwt = jwt or fresh
-
     # 抓包拿到的那个 token 一小时就作废。凭据管理器里存着 refresh_token，能自己
-    # 续 —— 换掉 URL 上的 token，就不必再为了刷新凭据去开 mitmdump 重抓一次。
-    if AUTO_TOKEN and 'token=' in url:
-        fresh = _fresh_token()
-        if fresh and fresh == old_token:
-            # 凭据里那张和抓包里那张本来就是同一个字符串，URL 已经是对的了
-            # （而且是正确编码过的）—— 一个字都别动，改了只会引入风险。
-            if _TOKEN_SEEN.get('v') != fresh:
-                _TOKEN_SEEN['v'] = fresh
-                log('token: %s… credential store matches the capture, url left as is'
-                    % fresh[:10])
-        elif fresh:
-            # 必须自己 percent-encode。token 里含 `+` `/` `:`，直接塞进 query 的话
-            # 服务端会把 `+` 解析成空格 —— 值只差一个字符，握手直接 401
-            # （"WebSocket handshake failed: HTTP/1.1 401 Unauthorized"）。
-            enc = quote(fresh, safe='')
-            url = re.sub(r'([?&])token=[^&]*',
-                         lambda _m: _m.group(1) + 'token=' + enc, url)
-            if _TOKEN_SEEN.get('v') != fresh:
-                _TOKEN_SEEN['v'] = fresh
-                log('token: %s… from the credential store (%d chars)'
-                    % (fresh[:10], len(fresh)))
-            # 抓包里 jwt 和 URL 上的 token 是同一张票。它过期后图片上传会 401，
-            # 所以只要确认「本来就是同一张」，就跟着一起换。
-            if jwt and old_token and jwt == old_token:
-                jwt = fresh
-                log('bearer jwt refreshed from the same credential')
+    # 续 —— 换掉 URL 上的 token，并同步更新同源的 bearer jwt（包括 LAST_GOOD_CFG
+    # 复用的凭据型 jwt），否则 WebSocket 能通但附件上传仍会拿着旧 jwt 报 401。
+    if AUTO_TOKEN:
+        if 'token=' not in url:
+            fresh = _fresh_token()
+            if fresh:
+                if 'surfaceType=' not in url:
+                    sep2 = '&' if '?' in url else '?'
+                    url = url + sep2 + 'surfaceType=QUICK_WORK_DESKTOP_WINDOWS'
+                sep2 = '&' if '?' in url else '?'
+                url = url + sep2 + 'token=' + quote(fresh, safe='')
+                if _TOKEN_SEEN.get('v') != fresh:
+                    _TOKEN_SEEN['v'] = fresh
+                    log('token: %s… from the credential store, url synthesized (%d chars)'
+                        % (fresh[:10], len(fresh)))
+                if not jwt or jwt_from_cred:
+                    if jwt and jwt != fresh:
+                        log('bearer jwt refreshed from the credential store')
+                    jwt = fresh
+                    jwt_from_cred = True
+        else:
+            fresh = _fresh_token()
+            if fresh and fresh == old_token:
+                # 凭据里那张和抓包里那张本来就是同一个字符串，URL 已经是对的了
+                # （而且是正确编码过的）—— 一个字都别动，改了只会引入风险。
+                if _TOKEN_SEEN.get('v') != fresh:
+                    _TOKEN_SEEN['v'] = fresh
+                    log('token: %s… credential store matches the capture, url left as is'
+                        % fresh[:10])
+            elif fresh:
+                # 必须自己 percent-encode。token 里含 `+` `/` `:`，直接塞进 query 的话
+                # 服务端会把 `+` 解析成空格 —— 值只差一个字符，握手直接 401
+                # （"WebSocket handshake failed: HTTP/1.1 401 Unauthorized"）。
+                enc = quote(fresh, safe='')
+                url = re.sub(r'([?&])token=[^&]*',
+                             lambda _m: _m.group(1) + 'token=' + enc, url)
+                if _TOKEN_SEEN.get('v') != fresh:
+                    _TOKEN_SEEN['v'] = fresh
+                    log('token: %s… from the credential store (%d chars)'
+                        % (fresh[:10], len(fresh)))
+                if not jwt or jwt_from_cred or (old_token and jwt == old_token):
+                    if jwt != fresh:
+                        log('bearer jwt refreshed from the same credential')
+                    jwt = fresh
+                    jwt_from_cred = True
 
-    LAST_GOOD_CFG.update({'tenant': tenant, 'wsPath': ws_path, 'jwt': jwt})
+    LAST_GOOD_CFG.update({'tenant': tenant, 'wsPath': ws_path, 'jwt': jwt,
+                          'jwtFromCred': jwt_from_cred})
     if not jwt:
         log('warning: no bearer jwt captured; chat works via token in URL, image upload may fail')
     token = ''
@@ -883,7 +892,7 @@ def _fresh_token(force=False):
             cached_exp = float(cache.get('expires_at') or 0)
         except Exception:
             cached_exp = 0.0
-        if cached and cached_exp - now > 600:
+        if not force and cached and cached_exp - now > 600:
             _MEM_TOKEN['token'] = cached
             _MEM_TOKEN['exp'] = cached_exp
             return cached
@@ -898,7 +907,7 @@ def _fresh_token(force=False):
             exp = 0.0
         # 凭据管理器里那张是 Quick 自己续的，只要它还有效就直接用：这条路不需要
         # client_secret，也就不会碰到 401 invalid_client。
-        if tok and exp - now > 300:
+        if tok and exp - now > 300 and (not force or tok != _MEM_TOKEN.get('token')):
             _token_cache_write(tok, exp)
             return tok
         if not cred and not force:

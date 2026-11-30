@@ -26,7 +26,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 
 APP_NAME = 'OmniRelay'
-APP_VERSION = '0.0.20'
+APP_VERSION = '0.0.21'
 
 
 # --------------------------------------------------------------------------
@@ -550,7 +550,7 @@ def inline_attachment(image):
     }
 
 
-def upload_attachment(image, cfg, session_id):
+def upload_attachment(image, cfg, session_id, on_401=None):
     if not cfg.get('jwt') and not cfg.get('token'):
         log('skip attachment upload: no jwt and no ws token available')
         return None
@@ -560,11 +560,41 @@ def upload_attachment(image, cfg, session_id):
     url = (base + 'upload-attachment?name=' + quote(image['name']) +
            '&contentType=' + quote(image['mime']) + '&contentLength=' + str(len(buf)))
     log('uploading %s %s bytes=%d' % (att_type, image['name'], len(buf)))
-    up = http_post(url, buf, {
+    post_headers = {
         'Content-Type': 'application/octet-stream',
         'x-amzn-qs-internal-trace-id': str(uuid.uuid4()),
-    }, cfg)
+    }
+    up = http_post(url, buf, post_headers, cfg)
     log('upload status=%s body=%s' % (up['status'], up['body'][:300]))
+    if up['status'] == 401:
+        fresh = ''
+        try:
+            if callable(on_401):
+                fresh = on_401() or ''
+            else:
+                import qr_auth
+                if qr_auth.AUTO_TOKEN:
+                    fresh = qr_auth._fresh_token(force=True) or ''
+        except Exception as e:
+            log('upload 401 token refresh failed: ' + str(e))
+        cur_tok = cfg.get('jwt') or cfg.get('token') or ''
+        if fresh and fresh != cur_tok:
+            log('upload got 401; retrying with refreshed token')
+            cfg['jwt'] = fresh
+            cfg['token'] = fresh
+            if on_401 is None:
+                try:
+                    import qr_auth
+                    if qr_auth.LAST_GOOD_CFG.get('tenant'):
+                        qr_auth.LAST_GOOD_CFG['jwt'] = fresh
+                        qr_auth.LAST_GOOD_CFG['jwtFromCred'] = True
+                except Exception:
+                    pass
+            up = http_post(url, buf, {
+                'Content-Type': 'application/octet-stream',
+                'x-amzn-qs-internal-trace-id': str(uuid.uuid4()),
+            }, cfg)
+            log('upload retry status=%s body=%s' % (up['status'], up['body'][:300]))
     if not (200 <= up['status'] < 300):
         raise RuntimeError('upload-attachment HTTP %s: %s' % (up['status'], up['body'][:300]))
     attachment_id = parse_attachment_id(up['body'])

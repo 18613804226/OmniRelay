@@ -69,9 +69,13 @@ jobs:
 
       - name: Build OmniRelay.exe
         run: |
+          $root = (Get-Location).Path
+          $iconPath = (Resolve-Path assets/quick-ui.ico).Path
+          $versionFile = (Resolve-Path build/version_info.txt).Path
+          $entryScript = (Resolve-Path quick_proxy.py).Path
           python -m PyInstaller --onefile --noconsole `
-            --icon assets/quick-ui.ico `
-            --version-file build/version_info.txt `
+            --icon "$iconPath" `
+            --version-file "$versionFile" `
             --collect-all webview `
             --collect-all pythonnet `
             --hidden-import clr `
@@ -79,10 +83,10 @@ jobs:
             --hidden-import qr_diagnostics `
             --clean --noconfirm `
             --name OmniRelay `
-            --distpath dist `
-            --workpath build `
-            --specpath build `
-            quick_proxy.py
+            --distpath "$root\dist" `
+            --workpath "$root\build" `
+            --specpath "$root\build" `
+            "$entryScript"
 
       - name: Verify exe version metadata and checksum
         run: |

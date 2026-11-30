@@ -719,6 +719,8 @@ def selftest():
         def fake_post(url, body, headers, cfg, timeout=60):
             http_calls.append(('POST', url, body, headers))
             if 'upload-attachment' in url:
+                if cfg.get('jwt') == 'expired-tok':
+                    return {'status': 401, 'body': '{"Message":"Token verification failed"}'}
                 return {'status': 200, 'body': '{"attachmentId":"11111111-2222-3333-4444-555555555555"}'}
             return {'status': 200, 'body': json.dumps({'eventResponse': {'invokeAgentResponse': {
                 'api_response': {'status': 200, 'body': {'path': '/data/s3files/u/img.png'}}
@@ -751,8 +753,41 @@ def selftest():
                   up_txt['type'] == 'file'
                   and up_txt['mimeType'] == 'text/plain'
                   and up_txt['path'] == '/data/s3files/u/img.png')
+            dlp_polls.append({'status': 200, 'body': '{"dlpJobStatus":"COMPLETED","policyAction":"ALLOW"}'})
+            cfg_401 = {'tenant': 'https://example.quick', 'jwt': 'expired-tok', 'url': 'wss://example.quick/ws'}
+            up_retry = _cm.upload_attachment(
+                {'name': 'retry.png', 'mime': 'image/png', 'buffer': b'PNGDATA'},
+                cfg_401,
+                'sid-123',
+                on_401=lambda: 'fresh-tok')
+            check('upload_attachment retries on HTTP 401 with refreshed token',
+                  up_retry['path'] == '/data/s3files/u/img.png' and cfg_401['jwt'] == 'fresh-tok')
         finally:
             _cm.http_post, _cm.http_get = saved_http
+
+        import qr_auth as _qa
+        saved_qa = (dict(_qa.LAST_GOOD_CFG), dict(_qa._TOKEN_SEEN), _qa.AUTO_TOKEN,
+                    _qa.read_if_exists, _qa._cred_json, _qa._fresh_token)
+        try:
+            _qa.LAST_GOOD_CFG.clear()
+            _qa.LAST_GOOD_CFG.update({'tenant': '', 'wsPath': '', 'jwt': '', 'jwtFromCred': False})
+            _qa._TOKEN_SEEN.clear()
+            _qa.AUTO_TOKEN = True
+            _qa.read_if_exists = lambda _p: ''
+            _qa._cred_json = lambda: {'tenant_url': 'https://example.quick'}
+            tok_seq = iter(['tok-v1', 'tok-v2'])
+            _qa._fresh_token = lambda force=False: next(tok_seq)
+            c1 = _qa.get_config('sid-a')
+            c2 = _qa.get_config('sid-b')
+            check('get_config keeps bearer jwt synced across LAST_GOOD_CFG credential refreshes',
+                  c1['jwt'] == 'tok-v1' and c1['token'] == 'tok-v1'
+                  and c2['jwt'] == 'tok-v2' and c2['token'] == 'tok-v2')
+        finally:
+            _qa.LAST_GOOD_CFG.clear()
+            _qa.LAST_GOOD_CFG.update(saved_qa[0])
+            _qa._TOKEN_SEEN.clear()
+            _qa._TOKEN_SEEN.update(saved_qa[1])
+            _qa.AUTO_TOKEN, _qa.read_if_exists, _qa._cred_json, _qa._fresh_token = saved_qa[2:]
 
         inl = _cm.inline_attachment({'name': 's.png', 'mime': 'image/png', 'buffer': b'abc'})
         check('inline_attachment encodes base64 data',
