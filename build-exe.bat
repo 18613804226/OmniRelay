@@ -30,7 +30,7 @@ if not defined PY (
 echo python = %PY%
 echo.
 
-echo [1/3] syntax check ...
+echo [1/4] syntax check ...
 "%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_magpie.py" "%~dp0qr_ws.py" "%~dp0qr_workspace.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_icons.py" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] syntax error, see the line number above.
@@ -40,13 +40,22 @@ if errorlevel 1 (
 echo       ok
 
 echo.
-echo [2/3] installing pyinstaller (skipped when already present) ...
+echo [2/4] installing pyinstaller (skipped when already present) ...
 "%PY%" -m pip install --quiet --upgrade pyinstaller pywebview pythonnet
 if errorlevel 1 echo [WARN] pip failed - continuing in case pyinstaller already exists.
 
 echo.
-echo [3/3] building dist\OmniRelay.exe ...
-"%PY%" -m PyInstaller --onefile --noconsole --icon "%~dp0assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0quick_proxy.py"
+echo [3/4] generating Windows version info ...
+"%PY%" "%~dp0scripts\make_version_info.py" --out "%~dp0build\version_info.txt"
+if errorlevel 1 (
+  echo [ERROR] failed to generate version info.
+  pause
+  exit /b 1
+)
+
+echo.
+echo [4/4] building dist\OmniRelay.exe ...
+"%PY%" -m PyInstaller --onefile --noconsole --icon "%~dp0assets\quick-ui.ico" --version-file "%~dp0build\version_info.txt" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0quick_proxy.py"
 if errorlevel 1 (
   echo [ERROR] build failed.
   pause

@@ -25,6 +25,10 @@ def _gui_main():
 
 if __name__ == '__main__':
     args = sys.argv[1:]
+    if args and args[0] in ('--version', '-V'):
+        import qr_common
+        print('%s %s' % (qr_common.APP_NAME, qr_common.APP_VERSION))
+        sys.exit(0)
     if not args or args[0] in ('--ui', '-u'):
         _gui_main()
     else:

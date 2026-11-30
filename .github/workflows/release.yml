@@ -1,0 +1,113 @@
+name: Release OmniRelay.exe
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (e.g. 1.0.1); leave blank to use qr_common.APP_VERSION'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Resolve and sync build version
+        run: |
+          $raw = ''
+          if ('${{ github.ref }}'.StartsWith('refs/tags/v')) {
+            $raw = '${{ github.ref }}'.Substring('refs/tags/v'.Length)
+          } elseif ('${{ inputs.version }}'.Trim() -ne '') {
+            $raw = '${{ inputs.version }}'.Trim().TrimStart('v', 'V')
+          } else {
+            $raw = python -c "import qr_common; print(qr_common.APP_VERSION)"
+          }
+          $ver = $raw.Trim()
+          if (-not $ver) { throw "Failed to resolve build version" }
+
+          $current = (python -c "import qr_common; print(qr_common.APP_VERSION)").Trim()
+          if ($ver -ne $current) {
+            Write-Host "Syncing qr_common.APP_VERSION from $current to $ver for build"
+            $content = Get-Content -Raw -Encoding UTF8 qr_common.py
+            $updated = [regex]::Replace($content, "(?m)^APP_VERSION\s*=\s*['""][^'""]+['""]", "APP_VERSION = '$ver'")
+            if ($updated -eq $content) { throw "Could not patch APP_VERSION in qr_common.py" }
+            Set-Content -Path qr_common.py -Value $updated -Encoding UTF8 -NoNewline
+          }
+          "BUILD_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using BUILD_VERSION=$ver"
+
+      - name: Syntax check
+        run: |
+          $files = @('quick_proxy.py') + (Get-ChildItem -Filter 'qr_*.py' | ForEach-Object { $_.Name })
+          python -m py_compile @files
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade pyinstaller pywebview pythonnet
+
+      - name: Generate Windows version info
+        run: |
+          python scripts/make_version_info.py --version $env:BUILD_VERSION --out build/version_info.txt
+
+      - name: Build OmniRelay.exe
+        run: |
+          python -m PyInstaller --onefile --noconsole `
+            --icon assets/quick-ui.ico `
+            --version-file build/version_info.txt `
+            --collect-all webview `
+            --collect-all pythonnet `
+            --hidden-import clr `
+            --hidden-import qr_ui `
+            --hidden-import qr_diagnostics `
+            --clean --noconfirm `
+            --name OmniRelay `
+            --distpath dist `
+            --workpath build `
+            --specpath build `
+            quick_proxy.py
+
+      - name: Verify exe version metadata and checksum
+        run: |
+          $vi = (Get-Item dist\OmniRelay.exe).VersionInfo
+          Write-Host "ProductVersion=$($vi.ProductVersion) FileVersion=$($vi.FileVersion)"
+          if ($vi.ProductVersion -ne $env:BUILD_VERSION) {
+            throw "Expected ProductVersion '$($env:BUILD_VERSION)', got '$($vi.ProductVersion)'"
+          }
+          $hash = (Get-FileHash dist\OmniRelay.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  OmniRelay.exe" | Set-Content -Path dist\OmniRelay.exe.sha256 -Encoding ascii
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/OmniRelay.exe
+            dist/OmniRelay.exe.sha256
+
+      - name: Upload workflow artifact
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniRelay-${{ env.BUILD_VERSION }}-win64
+          path: |
+            dist/OmniRelay.exe
+            dist/OmniRelay.exe.sha256

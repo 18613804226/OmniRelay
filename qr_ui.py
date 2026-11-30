@@ -52,7 +52,7 @@ DEFAULTS.update({k: d for k, _, _, d in TOGGLES})
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _NEW_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-VERSION = '0.0.23'
+VERSION = qr_common.APP_VERSION
 ICO_B64 = qr_icons.ICO_B64
 PNG192 = qr_icons.PNG192
 PNG512 = qr_icons.PNG512
@@ -392,7 +392,7 @@ PAGE = r'''<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OmniRelay</title>
+<title>OmniRelay v%VERSION%</title>
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#4f7cff">
@@ -452,6 +452,7 @@ section[hidden]{display:none}
   background:linear-gradient(135deg,var(--accent),#8a5cf6);flex:none}
 .listrow .meta{flex:1;min-width:0}
 .listrow .name{font-size:14px;font-weight:600;color:var(--ink);font-family:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",sans-serif}
+.listrow .ver{font-size:11px;font-weight:500;color:var(--muted);margin-left:6px;padding:1px 6px;border:1px solid var(--line);border-radius:999px;vertical-align:middle}
 .listrow .sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .badge{font-size:11px;color:var(--muted);border:1px solid var(--line);padding:3px 8px;border-radius:999px}
 .badge.ok{color:var(--ok);border-color:rgba(31,157,85,.3)}
@@ -588,7 +589,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
       <div class="listrow">
         <img class="ico" src="/icon-192.png" alt="OmniRelay" style="background:transparent">
         <div class="meta">
-          <div class="name">OmniRelay</div>
+          <div class="name">OmniRelay <span class="ver">v%VERSION%</span></div>
           <div class="sub" id="ovSub">本地 OpenAI 兼容中继 · 未启动</div>
         </div>
         <span class="badge" id="ovBadge">离线</span>
@@ -1033,6 +1034,7 @@ $('#btnTheme').onclick = () => {
 
 def _page():
     return (PAGE
+            .replace('%VERSION%', VERSION)
             .replace('%FIELDS%', json.dumps([[k, label, d, hint] for k, label, d, hint in FIELDS],
                                             ensure_ascii=False))
             .replace('%TOGGLES%', json.dumps([[k, label, desc, d] for k, label, desc, d in TOGGLES],
@@ -1250,7 +1252,7 @@ def _native_app(url):
         print('pywebview 不可用，回退浏览器窗口: %s' % e)
         return False
     try:
-        win = webview.create_window('OmniRelay', url, width=1040, height=780,
+        win = webview.create_window('OmniRelay v%s' % VERSION, url, width=1040, height=780,
                                     min_size=(900, 620), background_color='#0d1220')
         _NATIVE['window'] = win
         webview.start()
