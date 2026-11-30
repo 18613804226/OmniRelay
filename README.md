@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ quickrelay
+# ⚡ OmniRelay
 
 **给 Amazon Quick 桌面端做的 OpenAI 兼容本地中继，让编码 agent 真正能操作工具**
 
@@ -22,7 +22,7 @@
 
 ---
 
-`quickrelay` 监听 `http://127.0.0.1:8767/v1`，把每个请求转发到 Quick 应用自身的
+`OmniRelay` 监听 `http://127.0.0.1:8767/v1`，把每个请求转发到 Quick 应用自身的
 WebSocket 聊天 API，再把流式返回的纯文本答案翻译成 OpenAI 的 `tool_calls`。
 
 把 Kilo Code、Cline、Roo Code、Continue 或任何其他 OpenAI 兼容 agent 指向它，模型就会开始读写文件，而不是回一句「我看不到你的设备」。
@@ -31,10 +31,10 @@ WebSocket 聊天 API，再把流式返回的纯文本答案翻译成 OpenAI 的 
 > 纯 Python 标准库实现，中继本身不需要 `pip install`。
 
 ```text
-  agent（Kilo Code、Cline 等）          quickrelay                  Quick 桌面端
-  ─────────────────────────────          ──────────                  ─────────────────
-  POST /v1/chat/completions   ──────►    提示词构建       ──────►    wss://…/streaming/quickwork-chat-bidirectional-stream
-  ◄────── SSE 文本 + tool_calls          帧解码           ◄──────    text_delta / turn_usage / text_complete
+  agent（Kilo Code、Cline 等）          OmniRelay                   Quick 桌面端
+  ─────────────────────────────          ─────────                   ─────────────────
+  POST /v1/chat/completions      ──────► 提示词构建       ──────►    wss://…/streaming/quickwork-chat-bidirectional-stream
+  ◄────── SSE 思考 + 文本 + tool_calls   帧解码           ◄──────    thinking_delta / text_delta / turn_usage / text_complete
 ```
 
 ## ✨ 特性
@@ -43,9 +43,11 @@ WebSocket 聊天 API，再把流式返回的纯文本答案翻译成 OpenAI 的 
 |---|---|
 | 🔌 **多协议端点** | OpenAI Chat / Anthropic Messages / OpenAI Responses / Google Gemini，流式与工具调用都支持 |
 | 🔁 **增量发送** | thread 由服务端保存，每轮只发新增的尾部，不重复、不复读 |
-| 📦 **绕开 64 KB 帧限制** | 超长内容按行截取并引导模型用自己的 `read` 工具补读，不摘要代码 |
+| 📦 **绕开 64 KB 帧限制** | 增量发送 + 超长历史/工具输出自动上传云端 `text/plain` 附件（`QUICK_TEXT_ATTACH`），免截断 |
+| 🧠 **思考流与断连止损** | 实时透传 `thinking_delta` → `reasoning_content`，长等待发 `ping` 保活，客户端断开立即发 `stop_generation` |
+| 📊 **模型与缓存看板** | 实时显示服务端实际路由模型（`resolved_model`）与 Prompt 缓存命中率 |
 | 🔑 **自动凭据续期** | 从 Windows 凭据管理器读取并续期令牌，无需每小时重新抓包 |
-| 🖥️ **图形界面** | 概览 / 配置 / 供应商 / 用量 / 说明五个标签，实时日志与用量卡片 |
+| 🖥️ **图形界面** | 原生桌面窗口（WebView2 优先），概览 / 配置 / 供应商 / 用量 / 说明五个标签，实时日志与用量卡片 |
 | 🌐 **多上游与多账号** | 除内置 Quick 外，可加任意 OpenAI 兼容上游，失败自动轮询换号 |
 | 🩺 **完整诊断工具** | 从握手到端到端提问，逐层判断到底是哪一层坏了 |
 
@@ -124,7 +126,7 @@ pip install mitmproxy
 
 **🖥️ 图形界面（推荐手动调参）**
 
-双击 `ui.bat`，或打包后的 `quick-ui.exe`。
+双击 `ui.bat`，或打包后的一体化单文件 `OmniRelay.exe`。
 
 </td>
 <td width="50%" valign="top">
@@ -136,6 +138,7 @@ pip install mitmproxy
 ```powershell
 python quick_proxy.py            # 默认打开图形界面
 python quick_proxy.py --server   # 无界面，直接跑中继
+# 单 exe 同样支持：OmniRelay.exe --server / --selftest
 ```
 
 </td>
@@ -150,34 +153,34 @@ python quick_proxy.py --server   # 无界面，直接跑中继
 |---|---|
 | provider | OpenAI Compatible |
 | base URL | `http://127.0.0.1:8767/v1` |
-| model | `smart`、`balance` 等，透传为 Quick 的 `agent_mode` |
+| model | `smart`、`balanced`、`fast`（不区分大小写，`balance` 自动兼容为 `balanced`；填 `quick-client` 则使用界面/环境变量里的默认模式） |
 | API key | 任意非空字符串 |
 
 ### 第 4 步：看它工作
 
-`quick-proxy.log` 和凭据文件在同一目录。一轮对话正常时，日志里会出现：
+运行日志写在 `state\quick-proxy.log`（打包版在 `OmniRelay.exe` 同级的 `state\` 下）。一轮对话正常时，日志里会出现：
 
 ```text
-send mode=full  hist=7617 bytes delta=7617 bytes
-send mode=delta hist=91300 bytes delta=5412 bytes     ← 只发新增的部分
-prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
+magpie resume: via=strict msgs=47 scope=560c3b9e tail=f0795b7e
+magpie turn: reused=True preamble=616B text=1195B wire=1813B images=0/0 text_att=0 pre_compact=False thread=28a2db12
+magpie reply: reused=True text_len=0 calls=1 notes=0 dropped=None truncated=False arg_errors=0 blocked=False
 ```
 
 ---
 
 ## 🖥️ 图形界面
 
-优先用 Edge / Chrome 的「应用模式」弹出一个无地址栏的独立窗口（像桌面程序），没有浏览器时回退到默认浏览器；关闭窗口即退出。
+优先通过 `pywebview` 打开原生桌面窗口（任务栏与标题栏直接使用应用图标），不可用时回退到 Edge / Chrome 的「应用模式」独立窗口或默认浏览器。
 
 界面采用 **Magpie 风格的分页**，包含 **概览 / 配置 / 供应商 / 用量 / 说明** 五个标签：
 
-- ⚙️ **配置**：端口、`agent_mode`、超时、单帧上限、增量 / 自动凭据 / 复用连接等
-- ▶️ **启停**：点「启动中继」拉起服务，「停止」关掉
+- ⚙️ **配置**：端口、默认模式（`smart` / `balanced` / `fast`）、思考强度、超时、单帧上限、增量 / 自动凭据 / 复用连接 / 转发思考过程 / 超长文本走附件 / 直聊模式等（**修改任意配置或开关后，需重启中继「停止 → 启动中继」才会保存并生效**）
+- ▶️ **启停**：点「启动中继」保存配置并拉起服务，「停止」关掉并清理残留端口进程
 - 📜 **日志**：深色日志区实时显示子进程输出
-- 📊 **用量**：顶部卡片显示请求数、输入 / 输出 tokens、上下文窗口、已发送字节、线程数
+- 📊 **用量**：顶部卡片显示请求数、输入 / 输出 tokens、上下文窗口、已发送字节、线程数；副标题显示实际服务模型与缓存命中率
 - 🩺 **诊断**：「离线自检」「握手探针」「真实提问」按钮
 
-配置保存在同目录的 `quick-ui.json`。
+配置保存在 `state\quick-ui.json`。
 
 ---
 
@@ -185,34 +188,37 @@ prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
 
 | 机制 | 说明 |
 |---|---|
-| 🧾 **提示词里的工具契约** | agent 的工具列表会被转成一段紧凑的说明，要求模型用 `<<<TOOL_CALL>>>{"name":…,"arguments":{…}}<<<END>>>` 的形式作答。此外还会解析多种兜底格式（类 XML 调用、patch 块、`=== READ: path ===` 标记），因为聊天模型并不总会守格式 |
-| 📄 **纯文本文件协议** | 如果模型坚持把文件内容直接叙述出来，`=== FILE: path === … === END FILE: path ===` 这样的块会被转换成 `write` 工具调用 |
-| ➕ **增量发送** | thread 状态（session id、已发送字节数、这段前缀的 sha1）持久化到 `quick-send-state.json`，每轮只发送新增的尾部。前缀对不上（agent 重写了自己的历史，或 thread 过期）时，就**新开**一个 thread 并完整发送一次历史，绝不重复追加 |
-| ✂️ **处理 64 KB 限制时不摘要代码** | 当某一轮的新内容装不进一帧时，中继发送前 N 行，并附加说明让模型用自己的 `read` 工具重新读取剩余部分。摘要一份模型马上就要编辑的文件，比少发一点更糟：模型会重写它从没见过的代码 |
-| 🚫 **不把文件内容粘贴进提示词** | 有读写工具时只给路径，模型自己用 `read` 取原文；用户粘贴的文本原样发送，只去掉内联的图片 / base64（它们已作为附件上传） |
-| 🗜️ **压缩是最后手段** | 只用于不携带工具结果的历史气泡（以及单条就超出帧上限的粘贴内容）。压缩按块进行、按 sha1 缓存，绝不会在思路中途截断 |
-| 🖼️ **图片** | 对话里的截图作为附件上传，按 `(thread, sha256)` 去重，所以一张 130 KB 的图片不会在每一轮工具调用时重复上传 |
+| 🧾 **Magpie 工具调用协议** | 带工具的请求在首次与定期重锚轮发送完整工具定义，续轮仅发送精简提醒；要求模型用 `<tool_call>{"name":…,"arguments":{…}}</tool_call>` 作答并实时流式剥离标签转成 OpenAI `tool_calls`，同时对参数类型与常见别名做 schema 回修，并抢救误走原生通道的客户端工具调用 |
+| ➕ **增量发送与锚定续接** | 基于链式消息哈希与回复锚点将会话持久化到 `state\quick-sessions.json`（无工具对话走 `state\quick-send-state.json`），每轮只发送新增尾部；若客户端改写旧历史导致哈希断开，按 reply/tail 或会话键兜底续接，thread 失效时才开新 thread 整段重发 |
+| 📎 **超长内容自动转云端附件** | 开启 `QUICK_TEXT_ATTACH`（默认开）且单帧超过 64 KB 时，自动把完整对话或本轮增量（完整保留历史工具输出，上限默认 2 MB）上传为云端 `text/plain` 附件，正文只发精简路径桩引导模型先读完附件再作答；仅上传失败或开启直聊模式时才降级为内联截断 |
+| 🚫 **不把文件内容粘贴进提示词** | 带工具链路让模型自己用 `read` 取原文；无工具请求可由工作区检索注入相关文件；常规瘦身只剥离 `bash` 等输出里的 ANSI 控制符与重复行，`read` 返回的代码逐字保留 |
+| 🖼️ **图片内联与云端上传** | ≤ 24 KB 且预算充裕的小图直接内联进帧（零 HTTP 耗时）；大图走 `upload-attachment` → DLP 扫描 → 工作区注册，并按 `(thread, sha256)` 去重，避免多轮重复上传 |
+| 🛡️ **保活、思考流与断连止损** | 长等待期间每 25 秒发一次 `ping` 心跳避免 `IDLE_TIMEOUT`；实时透传 `thinking_delta` 为 `reasoning_content`；下游客户端断开时立刻发送 `stop_generation` 中止服务端生成 |
 
 ---
 
 ## ⚙️ 配置
 
-所有配置都在 `start.bat` 里；默认值是经过真实会话检验后留下来的。你大概率会动到的几项：
+环境变量可在界面「配置」页设置，命令行启动时也在 `start.bat` 里配置；常用项：
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|
 | `QUICK_WS_PORT` | `8767` | 监听端口 |
 | `QUICK_WS_TIMEOUT` | `120000` | 每轮超时（毫秒），超时后发送 `stop_generation` |
-| `QUICK_AGENT_MODE` | `smart` | 默认模型模式；请求里的 `model` 字段优先（填 `balance` 即切换） |
-| `QUICK_DIRECT_CHAT` | `0` | 直聊模式。`1` 走轻量通道（更简短但**看不到图片附件**），`0` 走完整通道（支持截图） |
-| `QUICK_THINKING` | `medium` | 思考预算提示 |
+| `QUICK_AGENT_MODE` | `smart` | 默认模型模式；请求里的 `model` 字段优先（支持 `smart` / `balanced` / `fast`，不区分大小写，`balance` 兼容为 `balanced`） |
+| `QUICK_THINKING` | `medium` | 思考强度（`low` / `medium` / `high`） |
+| `QUICK_REASONING` | `1` | `1` = 流式透传思考过程为 `reasoning_content`，`0` = 关闭 |
+| `QUICK_TEXT_ATTACH` | `1` | `1` = 超 64 KB 自动上传云端 `text/plain` 附件避免截断（直聊模式开启时禁用） |
+| `QUICK_TEXT_ATTACH_MAX` | `2097152` | 云端文本附件的最大渲染字节数（默认 2 MB） |
+| `QUICK_DIRECT_CHAT` | `0` | 直聊模式。`1` 走轻量通道（更简短但**看不到图片和文本附件**），`0` 走完整通道 |
 | `QUICK_DELTA` | `1` | 增量发送；`0` = 每轮重发全部历史 |
 | `QUICK_AUTO_TOKEN` | `1` | 从凭据管理器读取 access token 并续期；没有抓包文件时还会用它合成连接地址 |
-| `QUICK_HIST_CHARS` | `1200000` | 触发一次历史压缩的历史大小 |
+| `QUICK_HIST_CHARS` | `1200000` | 无工具链路的触发历史压缩阈值 |
 | `QUICK_CONTEXT_TOKENS` | `auto` | `/v1/models` 上报的上下文窗口；`auto` = 用服务端自报的窗口，上限 200000 |
 | `QUICK_MAX_BYTES` | `60000` | 每个提示词的软字节预算（上游硬上限 62.5 KB） |
-| `QUICK_WORKSPACE` | *未设置* | 可选：第一轮内联进提示词的目录；不设置时模型用自己的工具读取文件 |
+| `QUICK_WORKSPACE` | *未设置* | 可选：无工具首轮内联的目录，留空时带工具链路会自动从客户端消息探测并由模型按需 `read` |
 | `QUICK_KEEPALIVE` | `0` | 每个 thread 复用一条 WebSocket（省掉 TLS + 握手） |
+| `QUICK_PING_INTERVAL` | `25` | 长等待期间 WebSocket `ping` 心跳间隔（秒） |
 
 ---
 
@@ -235,12 +241,12 @@ prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
 
 ## 📊 用量统计
 
-每轮结束会累计请求数、输入 / 输出 token、上下文窗口、已发送字节和线程数：
+每轮结束会累计请求数、输入 / 输出 token、上下文窗口、已发送字节、线程数、实际服务模型（`resolved_model`）与缓存读写 token（`cache_read_tokens` / `cache_write_tokens`）：
 
-- 界面顶部卡片实时显示（每秒轮询）
+- 界面顶部卡片和概览状态栏实时显示（每秒轮询）
 - `GET http://127.0.0.1:8767/v1/stats` 返回同一份 JSON，方便脚本 / 客户端读取
-- 同时落盘 `quick-stats.json`（同目录），界面在服务未启动时也能显示上次数据
-- 每条请求另记 `quick-requests.jsonl`（时间、模型、模式、输入 / 输出 tokens、耗时），`GET /v1/requests?n=50` 读取最近 N 条，界面「用量统计」下方显示最近 6 条
+- 同时落盘 `state\quick-stats.json`，界面在服务未启动时也能显示上次数据
+- 每条请求另记 `state\quick-requests.jsonl`（时间、请求模型、实际模型、模式、输入 / 输出 tokens、缓存命中、耗时），`GET /v1/requests?n=50` 读取最近 N 条，界面「概览」下方显示最近 5 条，「用量」标签展示完整历史表
 
 > [!NOTE]
 > Quick 的 `turn_usage` token 数不是真值（30 KB 提示词会报 `input_tokens=4`），界面在数值过小时按 3 字符 ≈ 1 token 估算；`context_window` 是服务端真实值。
@@ -255,7 +261,7 @@ prompt parts delta=5412 ctx=0 tools=459 instr=0 ask=239 bytes=6120
 |---|---|
 | base URL | `http://127.0.0.1:8767/v1` |
 | API key | 任意非空字符串 |
-| model | `smart` / `balance`（透传为 Quick 的 `agent_mode`） |
+| model | `smart` / `balanced` / `fast`（透传为 Quick 的 `agent_mode`） |
 
 ### 多协议端点
 
@@ -334,7 +340,7 @@ python quick_proxy.py --server
 
 | 文件 | 作用 |
 |---|---|
-| `quick_proxy.py` | 命令行入口，只负责导入运行时并调用 `main()`；`.bat` 和 PyInstaller 的入口保持不变 |
+| `quick_proxy.py` | 统一入口（默认打开界面，带 `--server` / `--selftest` 等参数走命令行）；同时作为一体化 `OmniRelay.exe` 的打包入口 |
 | `qr_runtime.py` | HTTP / SSE 服务与多协议路由调度，并向下导出各子模块符号以保持兼容 |
 | `qr_magpie.py` | Magpie 工具调用协议、流式标签解析、Schema 校验与会话存储 |
 | `qr_ws.py` | RFC6455 WebSocket 客户端、Quick 帧编解码、连接池与轮次驱动 |
@@ -345,11 +351,11 @@ python quick_proxy.py --server
 | `qr_protocols.py` | Anthropic Messages / OpenAI Responses / Gemini → OpenAI Chat 的协议翻译 |
 | `qr_providers.py` | 多上游 Provider 抽象（quick / 任意 OpenAI 兼容 URL） |
 | `qr_agents.py` | 把 base URL / model 写进 Kilo Code、Cline 的配置（保留注释） |
-| `qr_ui.py` | HTML 图形界面（参考 Magpie：概览 / 配置 / 供应商 / 用量 / 说明） |
+| `qr_ui.py` | HTML 图形界面（WebView2 原生窗口 / 浏览器应用模式；概览 / 配置 / 供应商 / 用量 / 说明） |
 | `qr_icons.py` | 界面图标资源（ICO / PNG 的 base64 内嵌，打包时无需外部文件） |
 | `scripts\*.bat` | 诊断 / 探针脚本（handshake、selftest、probe 等），日常入口仍是根目录的 `start.bat` / `ui.bat` |
 | `assets\quick-ui.ico` | 打包用的图标源文件（多尺寸 16..256） |
-| `state\` | 运行期产物：日志、令牌缓存、会话 id、用量与请求记录（自动生成，已 gitignore） |
+| `state\` | 运行期产物：日志、UI 配置、令牌缓存、会话 id、用量与请求记录（自动生成，已 gitignore） |
 
 `qr_runtime.py` 汇总导出了 `qr_common` / `qr_auth` / `qr_magpie` / `qr_ws` / `qr_workspace`；`qr_diagnostics` 由 `main()` 按需导入。各子模块按严格单向依赖组织，避免循环引用。PyInstaller 会沿 import 自动把 `qr_*.py` 打进同一个 exe。
 
@@ -357,14 +363,13 @@ python quick_proxy.py --server
 
 ## 📦 打包
 
-`build-exe.bat` 会先做语法检查，按需安装 PyInstaller，然后构建两个产物：
+`build-exe.bat` 会先做语法检查，按需安装 PyInstaller，然后构建单文件可执行程序：
 
 | 产物 | 说明 |
 |---|---|
-| `dist\quick-proxy.exe` | 中继本体（`--onefile` 控制台程序） |
-| `dist\quick-ui.exe` | 配置界面（`--onefile --noconsole`） |
+| `dist\OmniRelay.exe` | 一体化单文件程序（`--onefile --noconsole`）：双击打开配置界面，点击「启动中继」自动拉起自身 `--server` 子进程；也可在命令行加 `--server` / `--selftest` / `--probe` 运行 |
 
-把两个 exe 放同一目录，双击 `quick-ui.exe` 即可，界面会自动拉起旁边的 `quick-proxy.exe`，目标机不需要装 Python。机器上登录过 Quick 桌面端时，凭据从凭据管理器自动读取；若放了 `quick-auth.json`，exe 会搜索自己所在目录及最多三层上级目录。
+直接把 `OmniRelay.exe` 放到任意目录双击即可，目标机不需要装 Python。机器上登录过 Quick 桌面端时，凭据从凭据管理器自动读取；若放了 `quick-auth.json`，exe 会搜索自己所在目录及最多三层上级目录。
 
 > [!IMPORTANT]
 > 打包**不能**去掉对凭据管理器的依赖（这正是设计目的：令牌靠它保持新鲜）。
@@ -375,11 +380,8 @@ python quick_proxy.py --server
 # 1. 安装 PyInstaller（界面窗口还需要 pywebview + pythonnet）
 pip install --upgrade pyinstaller pywebview pythonnet
 
-# 2. 打包中继本体（控制台程序）
-python -m PyInstaller --onefile --clean --noconfirm --name quick-proxy --distpath dist --workpath build --specpath build quick_proxy.py
-
-# 3. 打包界面程序（无控制台窗口；图标要写绝对路径）
-python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --clean --noconfirm --name quick-ui --distpath dist --workpath build --specpath build qr_ui.py
+# 2. 打包一体化单文件 OmniRelay.exe（图标要写绝对路径）
+python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath dist --workpath build --specpath build quick_proxy.py
 ```
 
 ---
@@ -388,7 +390,7 @@ python -m PyInstaller --onefile --noconsole --icon "$PWD\assets\quick-ui.ico" --
 
 | 限制 | 说明 |
 |---|---|
-| **单条消息 64 KB** | 上游硬限制。中继会绕开它分段发送，但特别大的单个文件仍会多花一轮 `read` |
+| **单条消息 64 KB** | 上游硬限制。中继会通过增量发送和云端 `.txt` 附件（`QUICK_TEXT_ATTACH`）绕开它，大附件场景会额外花一轮上传与模型读取 |
 | **令牌约 1 小时后失效** | 除非应用在运行并刷新它。`QUICK_AUTO_TOKEN`（默认开）会从凭据管理器读取并续期；只有凭据管理器里没有 Quick 凭据时才需要跑一次 `capture\refresh-auth.bat` |
 | **`turn_usage` 的 token 计数不是真的** | 30 KB 的提示词会报 `input_tokens` 为 `4`。不要基于它做预算逻辑；同一帧里的 `context_window` **是**真实的 |
 | **仅 Windows 支持凭据相关功能** | 代理核心本身可移植，但认证路径假定存在凭据管理器 |

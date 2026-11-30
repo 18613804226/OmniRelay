@@ -886,6 +886,7 @@ class Handler(BaseHTTPRequestHandler):
         text_cap = max(8 * 1024, min(MG_UPSTREAM_TEXT_LIMIT, MAX_BYTES) - system_reserve
                        - nbytes(custom_prompt) - 1024)
         stats = {'truncated': False}
+        preamble_stats = {'truncated': False}
         reanchor_at = max(0, int(math.floor(_mg_env_num('QUICK_TOOL_REANCHOR', 6))))
 
         # ---- 这条对话接着哪条 thread：先严格前缀匹配，不行再按最后一条回复锚定 ----
@@ -951,10 +952,10 @@ class Handler(BaseHTTPRequestHandler):
         if not tools:
             preamble = ''
         elif not reuse or reanchor:
-            preamble = mg_fit_preamble(tools, tool_choice, text_cap, stats)
+            preamble = mg_fit_preamble(tools, tool_choice, text_cap, preamble_stats)
         else:
             preamble = '\n\n'.join(p for p in (
-                mg_fit_preamble(added, tool_choice, text_cap, stats) if added else '',
+                mg_fit_preamble(added, tool_choice, text_cap, preamble_stats) if added else '',
                 mg_build_tool_preamble(tools, tool_choice, reminder=True)) if p)
         known_names = list(known or []) if reuse else []
         tool_names = list(dict.fromkeys(known_names + [t['name'] for t in tools]))
@@ -1018,13 +1019,16 @@ class Handler(BaseHTTPRequestHandler):
             """按 runTurn 的算法拼这一轮要发的 user_message。continuation 为 None
             表示新 thread（整段对话 + 全量工具协议）。"""
             if continuation is None:
-                pre = mg_fit_preamble(tools, tool_choice, text_cap, stats) if tools else ''
+                pre_stats = {'truncated': False}
+                pre = mg_fit_preamble(tools, tool_choice, text_cap, pre_stats) if tools else ''
+                pre_compact = bool(pre_stats['truncated'])
                 names = [t['name'] for t in tools]
                 turns = 0
                 delta_msgs = convo[_mg_last_assistant(convo) + 1:]
                 tid = str(uuid.uuid4())
             else:
                 pre, names, turns = preamble, tool_names, spec_turns
+                pre_compact = bool(preamble_stats['truncated'])
                 delta_msgs = continuation['delta']
                 tid = continuation['entry']['threadId']
             # 小图直接内联进帧（零 HTTP 耗时）；放不下或大图走云端上传 + DLP + qbs-event 取 path
@@ -1071,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
             image_note = MG_IMAGE_NOTE % not_delivered if not_delivered else ''
             render_budget = max(4 * 1024, budget - inline_used)
             frame_cap = max(8 * 1024, text_cap - inline_used)
-            render_stats = {'truncated': False}
+            render_stats = {'truncated': False, 'hard_truncated': False}
             prefix = ''
             if continuation is None:
                 text = mg_render_transcript(convo, '', max_bytes=render_budget, stats=render_stats,
@@ -1084,15 +1088,18 @@ class Handler(BaseHTTPRequestHandler):
                         + image_note)
             wire_candidate = (pre + '\n\n' + text) if pre else text
             text_att_count = 0
-            if text_attach_on and (render_stats['truncated'] or nbytes(wire_candidate) > frame_cap):
-                full_stats = {'truncated': False}
+            hard_truncated = bool(render_stats.get('hard_truncated'))
+            if text_attach_on and (hard_truncated or nbytes(wire_candidate) > frame_cap):
+                full_stats = {'truncated': False, 'hard_truncated': False}
                 if continuation is None:
                     full_text = mg_render_transcript(convo, '', max_bytes=text_attach_max, stats=full_stats,
-                                                     tool_slimmer=slim_for_tool) + image_note
+                                                     tool_slimmer=slim_for_tool,
+                                                     stale_tool_cap=text_attach_max) + image_note
                 else:
                     full_text = (prefix + mg_render_delta(continuation['delta'],
                                                           max_bytes=max(4 * 1024, text_attach_max - nbytes(prefix)),
-                                                          stats=full_stats, tool_slimmer=slim_for_tool)
+                                                          stats=full_stats, tool_slimmer=slim_for_tool,
+                                                          stale_tool_cap=text_attach_max)
                                  + image_note)
                 need_attach = (nbytes(full_text) > nbytes(text) + 256) or (nbytes(wire_candidate) > frame_cap)
                 if need_attach:
@@ -1109,23 +1116,23 @@ class Handler(BaseHTTPRequestHandler):
                             text_att_count += 1
                             text = _build_text_attach_stub(up, len(full_buf), delta_msgs,
                                                            continuation, render_budget) + image_note
-                            render_stats['truncated'] = bool(full_stats['truncated'])
+                            hard_truncated = bool(full_stats.get('hard_truncated'))
                             log('text overflow uploaded as %s (%dB -> stub %dB)'
                                 % (up['name'], len(full_buf), nbytes(text)))
                     except Exception as e:
                         log('text attachment upload failed, falling back to inline truncation: ' + str(e))
-            if render_stats['truncated']:
-                stats['truncated'] = True
+            turn_truncated = hard_truncated
             wire = (pre + '\n\n' + text) if pre else text
             if nbytes(wire) > frame_cap:
                 # 实在放不下：先扔工具协议，保住用户这条消息（上游原话：工具调用降级，回答不降级）
                 wire = text if nbytes(text) <= frame_cap else mg_cap_text(text, frame_cap)
-                stats['truncated'] = True
+                turn_truncated = True
+            stats['truncated'] = turn_truncated
             if not wire.strip():
                 wire = '(empty)'
-            log('magpie turn: reused=%s preamble=%dB text=%dB wire=%dB images=%d/%d text_att=%d thread=%s'
+            log('magpie turn: reused=%s preamble=%dB text=%dB wire=%dB images=%d/%d text_att=%d pre_compact=%s thread=%s'
                 % (continuation is not None, nbytes(pre), nbytes(text), nbytes(wire),
-                   img_att_count, len(uniq), text_att_count, tid[:8]))
+                   img_att_count, len(uniq), text_att_count, pre_compact, tid[:8]))
             return {'thread_id': tid, 'preamble': pre, 'tool_names': names, 'spec_turns': turns,
                     'attachments': attachments, 'text': text, 'wire': wire}
 
@@ -1455,11 +1462,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def _agent_mode_for(payload):
     """请求里的 model 透传成 Quick 的 agent_mode（smart / balanced / fast 等）。
-    回显名 quick-client 不是真模式，落到 QUICK_AGENT_MODE / smart 的默认值。"""
+    回显名 quick-client 不是真模式，落到 QUICK_AGENT_MODE / smart 的默认值。
+    统一转小写，并将常见拼写 balance 兼容为 balanced。"""
     req_mode = str(payload.get('model') or '').strip()
-    if req_mode and req_mode != MODEL:
-        return req_mode
-    return os.environ.get('QUICK_AGENT_MODE') or 'smart'
+    if req_mode and req_mode.lower() != MODEL.lower():
+        return normalize_agent_mode(req_mode)
+    return normalize_agent_mode(os.environ.get('QUICK_AGENT_MODE') or 'smart')
 
 
 
@@ -1487,9 +1495,21 @@ def _utf8_console():
     (that is the "window flashes and closes" failure). So the console codepage
     is switched from here instead, and stdout is made line-buffered so a killed
     run still leaves partial output behind."""
+    if os.name == 'nt' and (sys.stdout is None or sys.stderr is None):
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.AttachConsole(-1):
+                if sys.stdout is None:
+                    sys.stdout = open('CONOUT$', 'w', encoding='utf-8', errors='replace', buffering=1)
+                if sys.stderr is None:
+                    sys.stderr = open('CONOUT$', 'w', encoding='utf-8', errors='replace', buffering=1)
+        except Exception:
+            pass
     try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
-        sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+        if sys.stdout is not None:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+        if sys.stderr is not None:
+            sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
     except Exception:
         pass
     if os.name != 'nt':
@@ -1510,7 +1530,7 @@ def main():
         from qr_agents import write_agent
         try:
             target = write_agent(name, 'http://127.0.0.1:%d/v1' % PORT,
-                                 os.environ.get('QUICK_AGENT_MODE') or 'smart')
+                                 normalize_agent_mode(os.environ.get('QUICK_AGENT_MODE') or 'smart'))
             print('已写入 %s 配置: %s' % (name, target))
             return
         except Exception as e:

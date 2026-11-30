@@ -281,21 +281,24 @@ def _mg_is_tool(m):
     return mg_canon_role(m.get('role')) == 'tool' or m.get('role') == 'function'
 
 
-def _mg_tool_block(m, cap, stats=None, tool_slimmer=None):
+def _mg_tool_block(m, cap, stats=None, tool_slimmer=None, stale=False):
     """translate.mjs toolBlock"""
     body = mg_text_of(m.get('content'))
     if tool_slimmer is not None and body:
         body = tool_slimmer(m, body)
     if nbytes(body) > cap:
         body = mg_shrink_tool(body, cap)
-        if stats is not None:
-            stats['truncated'] = True
+        _mg_cut(stats, hard=not stale)
+        if stale and stats is not None:
+            stats['stale_squeezed'] = True
     return {'tool': True, 'head': _mg_tool_head(m), 'body': body}
 
 
-def _mg_cut(stats):
+def _mg_cut(stats, hard=True):
     if stats is not None:
         stats['truncated'] = True
+        if hard:
+            stats['hard_truncated'] = True
 
 
 def mg_fit_blocks(blocks, max_bytes, stats=None, pin_first=False):
@@ -352,7 +355,9 @@ def mg_squeeze_reminders(text, stats=None):
         inner = m.group(1)
         if nbytes(inner) <= MG_REMINDER_CAP:
             return m.group(0)
-        _mg_cut(stats)
+        _mg_cut(stats, hard=False)
+        if stats is not None:
+            stats['reminder_squeezed'] = True
         return '<system-reminder>%s</system-reminder>' % mg_shrink_tool(inner, MG_REMINDER_CAP)
     return _MG_REMINDER_RE.sub(repl, text)
 
@@ -393,7 +398,7 @@ def _mg_last_turn_cap(budget):
     return max(MG_USER_TURN_CAP, int(math.floor(budget * 0.6)))
 
 
-def mg_render_transcript(messages, system_text, max_bytes=None, stats=None, tool_slimmer=None):
+def mg_render_transcript(messages, system_text, max_bytes=None, stats=None, tool_slimmer=None, stale_tool_cap=None):
     """translate.mjs renderTranscript：整段对话渲染成文本（新 thread 用）。
 
     旧工具结果压到 2 KB、放不下时丢最老的块并标 omitted；最后一条用户消息裸发。"""
@@ -412,11 +417,13 @@ def mg_render_transcript(messages, system_text, max_bytes=None, stats=None, tool
     budget = max_bytes - sys_bytes - (MG_HISTORY_HEAD_RESERVE if len(messages) > 1 else 0)
     turn_cap = _mg_last_turn_cap(budget)
     fresh_tool_cap = max_bytes if math.isfinite(max_bytes) else MG_TOOL_RESULT_CAP
+    stale_cap = MG_STALE_TOOL_CAP if stale_tool_cap is None else stale_tool_cap
     blocks = []
     for i, m in enumerate(messages):
         if _mg_is_tool(m):
-            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap,
-                                         stats, tool_slimmer))
+            stale = i < last_asst
+            blocks.append(_mg_tool_block(m, stale_cap if stale else fresh_tool_cap,
+                                         stats, tool_slimmer, stale=stale))
         elif i == len(messages) - 1 and mg_canon_role(m.get('role')) == 'user':
             t = mg_text_of(m.get('content'))
             if nbytes(t) > turn_cap:
@@ -438,7 +445,7 @@ def mg_render_transcript(messages, system_text, max_bytes=None, stats=None, tool
     return '\n\n'.join(parts)
 
 
-def mg_render_delta(delta, max_bytes=None, stats=None, tool_slimmer=None):
+def mg_render_delta(delta, max_bytes=None, stats=None, tool_slimmer=None, stale_tool_cap=None):
     """translate.mjs renderDelta：只渲染这条 thread 还没见过的新消息。
 
     工具结果用 [tool_result …] 块、用户消息裸文本，块之间空一行。"""
@@ -448,11 +455,13 @@ def mg_render_delta(delta, max_bytes=None, stats=None, tool_slimmer=None):
     if foreign:
         last_asst = max(i for i, m in enumerate(delta) if mg_canon_role(m.get('role')) == 'assistant')
     fresh_tool_cap = max_bytes if math.isfinite(max_bytes) else MG_TOOL_RESULT_CAP
+    stale_cap = MG_STALE_TOOL_CAP if stale_tool_cap is None else stale_tool_cap
     blocks = []
     for i, m in enumerate(delta):
         if _mg_is_tool(m):
-            blocks.append(_mg_tool_block(m, MG_STALE_TOOL_CAP if i < last_asst else fresh_tool_cap,
-                                         stats, tool_slimmer))
+            stale = i < last_asst
+            blocks.append(_mg_tool_block(m, stale_cap if stale else fresh_tool_cap,
+                                         stats, tool_slimmer, stale=stale))
             continue
         role = mg_canon_role(m.get('role'))
         if role == 'assistant':

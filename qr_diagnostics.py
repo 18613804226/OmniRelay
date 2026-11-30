@@ -511,6 +511,77 @@ def selftest():
                   nbytes(s_fb[0]['text']) <= 60000
                   and not (s_fb[0]['attachments'] or [])
                   and MG_TRUNCATED_NOTE in raw_fb)
+
+            # 工具 schema 较多导致 preamble 降级成紧凑签名时，不应误报「已截断较早内容」
+            compact_props = {'arg_%d' % j: {'type': 'string'} for j in range(40)}
+            compact_raw = [
+                {'type': 'function', 'function': {
+                    'name': 'tool_%d' % i,
+                    'description': 'Tool %d for testing compact preamble' % i,
+                    'parameters': {'type': 'object', 'properties': compact_props},
+                }}
+                for i in range(45)
+            ]
+            compact_tools = mg_normalize_tools(compact_raw)
+            compact_pre_stats = {'truncated': False}
+            mg_fit_preamble(compact_tools, 'auto', 58000, compact_pre_stats)
+            sent.clear()
+            script[:] = ['收到']
+            sh_cmp = StreamCapHandler()
+            sh_cmp._chat_magpie({'model': 'quick-client', 'messages': [sysm, {'role': 'user', 'content': '短问题'}],
+                                 'tools': compact_raw, 'stream': True},
+                                '/v1/chat/completions', [sysm, {'role': 'user', 'content': '短问题'}],
+                                compact_tools, 'auto')
+            raw_compact = sh_cmp.wfile.getvalue().decode('utf-8', 'replace')
+            check('magpie does not emit truncation note when only tool preamble is compacted',
+                  compact_pre_stats['truncated']
+                  and len(sent) == 1
+                  and nbytes(sent[0]['text']) < 40000
+                  and 'parameters:' not in sent[0]['text']
+                  and MG_TRUNCATED_NOTE not in raw_compact)
+
+            # 旧工具结果被常规压缩到 2KB 但整帧未超 64KB 时，不应误报截断且不上传附件；
+            # 真正超 64KB 上传云端附件时，附件内保留完整旧工具结果（不压成 2KB）
+            fail_txt_upload['v'] = False
+            uploaded_txt.clear()
+            stale_call = {'role': 'assistant', 'content': '看下旧文件', 'tool_calls': [
+                {'id': 'call_stale_1', 'type': 'function',
+                 'function': {'name': 'read', 'arguments': '{"filePath":"old.ts"}'}}]}
+            stale_mid = 'STALE_' + ('a' * 3000) + 'STALE_MARKER_MIDDLE' + ('b' * 3000)
+            msgs_stale = [
+                {'role': 'user', 'content': '先看旧文件'},
+                stale_call,
+                {'role': 'tool', 'tool_call_id': 'call_stale_1', 'content': stale_mid},
+                {'role': 'assistant', 'content': '看完了'},
+                {'role': 'user', 'content': '继续改一下'},
+            ]
+            script[:] = ['继续改']
+            raw_stale, s_stale = stream_turn([sysm] + msgs_stale)
+            check('magpie does not emit truncation note or upload when only stale tool result is squeezed under 64KB',
+                  len(uploaded_txt) == 0
+                  and nbytes(s_stale[0]['text']) < 60000
+                  and MG_TRUNCATED_NOTE not in raw_stale)
+
+            uploaded_txt.clear()
+            fresh_call = {'role': 'assistant', 'content': '再看大文件', 'tool_calls': [
+                {'id': 'call_fresh_1', 'type': 'function',
+                 'function': {'name': 'read', 'arguments': '{"filePath":"big.ts"}'}}]}
+            msgs_overflow = [
+                {'role': 'user', 'content': '先看旧文件再看大文件'},
+                stale_call,
+                {'role': 'tool', 'tool_call_id': 'call_stale_1', 'content': stale_mid},
+                {'role': 'assistant', 'content': '看完了旧文件'},
+                {'role': 'user', 'content': '再读大文件'},
+                fresh_call,
+                {'role': 'tool', 'tool_call_id': 'call_fresh_1', 'content': 'FRESH_' + ('z' * 70000)},
+            ]
+            script[:] = ['分析完成']
+            raw_full_hist, s_full_hist = stream_turn([sysm] + msgs_overflow)
+            check('magpie preserves full stale tool output in cloud attachment when transcript overflows 64KB',
+                  len(uploaded_txt) == 1
+                  and 'STALE_MARKER_MIDDLE' in uploaded_txt[0]['buffer'].decode('utf-8')
+                  and len(s_full_hist[0]['attachments'] or []) == 1
+                  and MG_TRUNCATED_NOTE not in raw_full_hist)
         finally:
             _qp.upload_attachment, _qp.get_config_async = saved_att
 
@@ -690,13 +761,25 @@ def selftest():
         old_am = os.environ.get('QUICK_AGENT_MODE')
         try:
             os.environ.pop('QUICK_AGENT_MODE', None)
-            check('_agent_mode_for preserves smart and balanced and defaults quick-client to smart',
+            check('_agent_mode_for normalizes case, aliases balance->balanced, and defaults quick-client to smart',
                   _qp._agent_mode_for({'model': 'smart'}) == 'smart'
+                  and _qp._agent_mode_for({'model': 'Smart'}) == 'smart'
                   and _qp._agent_mode_for({'model': 'balanced'}) == 'balanced'
+                  and _qp._agent_mode_for({'model': 'Balanced'}) == 'balanced'
+                  and _qp._agent_mode_for({'model': 'balance'}) == 'balanced'
+                  and _qp._agent_mode_for({'model': 'Fast'}) == 'fast'
                   and _qp._agent_mode_for({'model': 'quick-client'}) == 'smart')
+            os.environ['QUICK_AGENT_MODE'] = 'Balance'
+            check('_agent_mode_for normalizes QUICK_AGENT_MODE env fallback',
+                  _qp._agent_mode_for({'model': 'quick-client'}) == 'balanced')
+            check('build_user_message normalizes agent_mode casing and balance alias',
+                  build_user_message('hi', {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'Balanced')['payload']['agent_mode'] == 'balanced'
+                  and build_user_message('hi', {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'balance')['payload']['agent_mode'] == 'balanced')
         finally:
             if old_am is not None:
                 os.environ['QUICK_AGENT_MODE'] = old_am
+            else:
+                os.environ.pop('QUICK_AGENT_MODE', None)
 
         # ---- 客户端断开联动 stop_generation ----
         class BrokenWFile:

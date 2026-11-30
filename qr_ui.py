@@ -32,7 +32,7 @@ REQUESTS_FILE = qr_common.state_path('quick-requests.jsonl')
 
 FIELDS = [
     ('QUICK_WS_PORT', '监听端口', '8767', 'base URL: http://127.0.0.1:<端口>/v1'),
-    ('QUICK_AGENT_MODE', '默认模型', 'smart', '请求里的 model 优先；smart / balance 等'),
+    ('QUICK_AGENT_MODE', '默认模型', 'smart', '请求里的 model 优先；smart / balanced / fast（改完需重启中继生效）'),
     ('QUICK_THINKING', '思考强度', 'medium', 'low / medium / high'),
     ('QUICK_WS_TIMEOUT', '单轮超时', '120000', '超时后发送 stop_generation'),
     ('QUICK_MAX_BYTES', '单帧软上限', '60000', '服务端硬限 64 KB，留壳位'),
@@ -52,7 +52,7 @@ DEFAULTS.update({k: d for k, _, _, d in TOGGLES})
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _NEW_GROUP = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-VERSION = '0.0.19'
+VERSION = '0.0.23'
 ICO_B64 = qr_icons.ICO_B64
 PNG192 = qr_icons.PNG192
 PNG512 = qr_icons.PNG512
@@ -112,8 +112,10 @@ def _msg_box(text):
 
 def _server_cmd():
     if getattr(sys, 'frozen', False):
-        exe = os.path.join(BASE, 'quick-proxy.exe')
-        return [exe, '--server'] if os.path.exists(exe) else []
+        if os.path.basename(sys.executable).lower() == 'quick-ui.exe':
+            exe = os.path.join(BASE, 'quick-proxy.exe')
+            return [exe, '--server'] if os.path.exists(exe) else []
+        return [sys.executable, '--server']
     return [sys.executable, os.path.join(BASE, 'quick_proxy.py'), '--server']
 
 
@@ -155,6 +157,11 @@ class State:
 
     def env(self):
         env = dict(os.environ)
+        if getattr(sys, 'frozen', False):
+            for k in list(env):
+                if k == '_MEIPASS2' or k.startswith('_PYI_'):
+                    env.pop(k, None)
+            env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
         for k, v in self.cfg.items():
             if v is None:
                 continue
@@ -385,7 +392,7 @@ PAGE = r'''<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>quickrelay</title>
+<title>OmniRelay</title>
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#4f7cff">
@@ -579,9 +586,9 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
   <section id="tab-overview">
     <div class="panel">
       <div class="listrow">
-        <div class="ico">Q</div>
+        <img class="ico" src="/icon-192.png" alt="OmniRelay" style="background:transparent">
         <div class="meta">
-          <div class="name">quickrelay</div>
+          <div class="name">OmniRelay</div>
           <div class="sub" id="ovSub">本地 OpenAI 兼容中继 · 未启动</div>
         </div>
         <span class="badge" id="ovBadge">离线</span>
@@ -617,6 +624,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
         <div class="fgrid" id="advFields"></div>
       </details>
       <div class="actions">
+        <div class="hint" style="margin-top:0">修改任意配置或开关后，需重启中继（停止 → 启动中继）才会保存并生效。</div>
         <button class="primary js-toggle">启动中继</button>
         <div class="diag">
           <span class="diagtitle">诊断</span>
@@ -665,7 +673,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
         Roo Code、Continue 等。<br>
         base URL：<code id="baseurl">http://127.0.0.1:8767/v1</code>
         <button class="cp" id="btnCopyUrl">复制</button><br>
-        API Key：任意非空；model：<code>smart</code> / <code>balance</code>。<br><br>
+        API Key：任意非空；model：<code>smart</code> / <code>balanced</code> / <code>fast</code>。<br><br>
         多协议：<code>/v1/messages</code>（Anthropic）、<code>/v1/responses</code>、
         <code>/v1beta/models/…:generateContent</code>（Gemini）。<br>
         一键写配置：<code>python quick_proxy.py --setup-agent kilo|cline</code>。<br><br>
@@ -1124,7 +1132,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/manifest.json':
             return self._send({
-                'id': '/', 'name': 'quickrelay', 'short_name': 'quickrelay',
+                'id': '/', 'name': 'OmniRelay', 'short_name': 'OmniRelay',
                 'start_url': '/', 'scope': '/', 'display': 'standalone',
                 'background_color': '#0d1220', 'theme_color': '#4f7cff',
                 'icons': [
@@ -1242,7 +1250,7 @@ def _native_app(url):
         print('pywebview 不可用，回退浏览器窗口: %s' % e)
         return False
     try:
-        win = webview.create_window('quickrelay', url, width=1040, height=780,
+        win = webview.create_window('OmniRelay', url, width=1040, height=780,
                                     min_size=(900, 620), background_color='#0d1220')
         _NATIVE['window'] = win
         webview.start()
@@ -1279,8 +1287,11 @@ def _open_app(url):
 
 
 def _kill_other_instances():
-    """打包态启动时结束其它 quick-ui.exe，避免对着旧代码的窗口点按钮。"""
+    """仅双 exe 旧模式（quick-ui.exe）按进程名结束其它界面实例；
+    单 exe（OmniRelay.exe）界面与 --server 子进程同名，改走控制端口接管。"""
     if not getattr(sys, 'frozen', False):
+        return
+    if os.path.basename(sys.executable).lower() != 'quick-ui.exe':
         return
     try:
         out = subprocess.run(

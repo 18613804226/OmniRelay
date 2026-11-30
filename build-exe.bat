@@ -1,7 +1,7 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  Build a single-file quick-proxy.exe with PyInstaller.
-rem  Output: dist\quick-proxy.exe
+rem  Build a single-file OmniRelay.exe with PyInstaller.
+rem  Output: dist\OmniRelay.exe
 rem  ASCII only on purpose.
 rem ---------------------------------------------------------------
 setlocal
@@ -30,7 +30,7 @@ if not defined PY (
 echo python = %PY%
 echo.
 
-echo [1/4] syntax check ...
+echo [1/3] syntax check ...
 "%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_magpie.py" "%~dp0qr_ws.py" "%~dp0qr_workspace.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_icons.py" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] syntax error, see the line number above.
@@ -40,32 +40,23 @@ if errorlevel 1 (
 echo       ok
 
 echo.
-echo [2/4] installing pyinstaller (skipped when already present) ...
+echo [2/3] installing pyinstaller (skipped when already present) ...
 "%PY%" -m pip install --quiet --upgrade pyinstaller pywebview pythonnet
 if errorlevel 1 echo [WARN] pip failed - continuing in case pyinstaller already exists.
 
 echo.
-echo [3/4] building quick-proxy.exe (server) ...
-"%PY%" -m PyInstaller --onefile --clean --noconfirm --name quick-proxy --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0quick_proxy.py"
+echo [3/3] building dist\OmniRelay.exe ...
+"%PY%" -m PyInstaller --onefile --noconsole --icon "%~dp0assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --hidden-import qr_ui --hidden-import qr_diagnostics --clean --noconfirm --name OmniRelay --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0quick_proxy.py"
 if errorlevel 1 (
-  echo [ERROR] server build failed.
+  echo [ERROR] build failed.
   pause
   exit /b 1
 )
 
 echo.
-echo [4/4] building quick-ui.exe (config panel, no console) ...
-"%PY%" -m PyInstaller --onefile --noconsole --icon "%~dp0assets\quick-ui.ico" --collect-all webview --collect-all pythonnet --hidden-import clr --clean --noconfirm --name quick-ui --distpath "%~dp0dist" --workpath "build" --specpath "build" "%~dp0qr_ui.py"
-if errorlevel 1 (
-  echo [ERROR] ui build failed.
-  pause
-  exit /b 1
-)
-
-echo.
-echo done: dist\quick-proxy.exe  +  dist\quick-ui.exe
-echo put both in the same folder; double-click quick-ui.exe for the config panel.
-echo quick-proxy.exe with no args also opens the panel; the panel launches it with --server.
-echo the panel needs no python on the target pc.
+echo done: dist\OmniRelay.exe
+echo double-click OmniRelay.exe for the config panel; it launches itself with --server.
+echo OmniRelay.exe --server / --selftest / --probe work from CLI as well.
+echo the exe needs no python on the target pc.
 echo.
 pause

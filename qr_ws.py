@@ -81,6 +81,15 @@ def build_session_connect(cfg, session_id):
     }
 
 
+def normalize_agent_mode(mode):
+    """Quick 界面显示 Smart / Balanced / Fast，协议层 agent_mode 为全小写；
+    同时把常见拼写 balance 兼容为 balanced。"""
+    m = str(mode or '').strip().lower()
+    if m == 'balance':
+        return 'balanced'
+    return m or 'smart'
+
+
 def build_user_message(prompt, cfg, session_id, attachments, agent_mode='', system=None, custom=''):
     url = cfg['url']
     trace = str(uuid.uuid4())
@@ -104,8 +113,8 @@ def build_user_message(prompt, cfg, session_id, attachments, agent_mode='', syst
         'traceparent': '00-' + trace.replace('-', '') + '-' + hexid + '-01',
         'message_id': 'msg-' + hexid,
         'thread_id': session_id,
-        'agent_mode': agent_mode or os.environ.get('QUICK_AGENT_MODE') or 'smart',
-        'thinking_effort': os.environ.get('QUICK_THINKING') or 'medium',
+        'agent_mode': normalize_agent_mode(agent_mode or os.environ.get('QUICK_AGENT_MODE') or 'smart'),
+        'thinking_effort': (os.environ.get('QUICK_THINKING') or 'medium').strip().lower() or 'medium',
         'user_timezone': os.environ.get('QUICK_TZ') or 'UTC',
         'user_locale': os.environ.get('QUICK_LOCALE') or 'en',
         'custom_prompt': None,
