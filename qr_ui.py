@@ -9,6 +9,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -339,13 +340,17 @@ class State:
         for p in data.get('providers') or []:
             item = dict(p)
             has_key = bool(item.get('key'))
+            key_count = 1 if has_key else 0
             if 'key' in item:
                 item['key'] = ''
             if isinstance(item.get('accounts'), list):
                 accs = item['accounts']
-                has_key = has_key or any(bool((a or {}).get('key')) for a in accs)
+                non_empty = [a for a in accs if bool((a or {}).get('key'))]
+                has_key = has_key or bool(non_empty)
+                key_count = len(non_empty) if accs else key_count
                 item['accounts'] = [{'has_key': bool((a or {}).get('key'))} for a in accs]
             item['has_key'] = has_key
+            item['key_count'] = key_count
             masked.append(item)
         out['providers'] = masked
         return out
@@ -359,22 +364,43 @@ class State:
         entry = dict(old)
         entry.update({'id': pid, 'type': p.get('type') or 'openai',
                       'base_url': (p.get('base_url') or '').strip()})
-        if p.get('key'):
-            entry['key'] = p['key']
+        raw_key = str(p.get('key') or '')
+        keys = [k.strip() for k in re.split(r'[,，;\r\n]+', raw_key) if k.strip()]
+        if len(keys) == 1:
+            entry['key'] = keys[0]
+            entry.pop('accounts', None)
+        elif len(keys) > 1:
+            entry['accounts'] = [{'key': k} for k in keys]
+            entry.pop('key', None)
+        elif isinstance(p.get('accounts'), list) and p['accounts']:
+            entry['accounts'] = p['accounts']
+            entry.pop('key', None)
         if isinstance(p.get('models'), list):
             entry['models'] = [m for m in p['models'] if m]
-        if isinstance(p.get('accounts'), list) and p['accounts']:
-            entry['accounts'] = p['accounts']
         entry.setdefault('enabled', True)
         data['providers'] = [x for x in data['providers'] if x.get('id') != pid] + [entry]
         qr_providers.save(data)
         return entry
+
+    def set_default_provider(self, pid):
+        pid = str(pid or '').strip()
+        data = qr_providers.load()
+        target = next((x for x in data['providers'] if x.get('id') == pid), None)
+        if target is None:
+            raise ValueError('unknown provider: ' + pid)
+        if target.get('enabled') is False:
+            raise ValueError('provider is disabled: ' + pid)
+        data['default'] = pid
+        qr_providers.save(data)
+        return pid
 
     def toggle_provider(self, pid, enabled):
         data = qr_providers.load()
         for x in data['providers']:
             if x.get('id') == pid:
                 x['enabled'] = bool(enabled)
+                if not enabled and data.get('default') == pid:
+                    data['default'] = 'quick'
                 qr_providers.save(data)
                 return x
         raise ValueError('unknown provider: ' + str(pid))
@@ -382,6 +408,8 @@ class State:
     def del_provider(self, pid):
         data = qr_providers.load()
         data['providers'] = [x for x in data['providers'] if x.get('id') != pid]
+        if data.get('default') == pid:
+            data['default'] = 'quick'
         qr_providers.save(data)
 
 
@@ -539,6 +567,16 @@ body.dark .opt .name{color:#dbe2f0}
 .provdetail code{background:var(--bg);border:1px solid var(--line);padding:1px 5px;border-radius:5px}
 .provider-form .field label{font-size:12px}
 .provider-form .inp input{height:34px}
+.prov-btns{display:flex;gap:6px;align-items:center}
+.presets{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:12px 0 4px}
+.presets .plbl{font-size:11.5px;color:var(--muted);margin-right:2px}
+.preset{height:26px;padding:0 10px;font-size:11.5px;font-weight:500;border-radius:999px;background:var(--bg);color:var(--ink)}
+.preset:hover{box-shadow:inset 0 0 0 1px var(--accent);color:var(--accent)}
+.badge.def{color:var(--accent);border-color:rgba(79,124,255,.35);background:rgba(79,124,255,.08)}
+.prov-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.prov-acts button{height:28px;font-size:11.5px;padding:0 10px}
+.mchip{display:inline-block;cursor:pointer;margin:2px 4px 2px 0;padding:1px 7px;border-radius:6px;background:var(--bg);border:1px solid var(--line);font:11.5px ui-monospace,Consolas,monospace;color:var(--ink)}
+.mchip:hover{border-color:var(--accent);color:var(--accent)}
 table.req{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 table.req th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:6px 4px;border-bottom:1px solid var(--line)}
 table.req td{padding:6px 4px;border-bottom:1px solid var(--line);color:var(--ink)}
@@ -644,14 +682,15 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
         <input class="prov-search" id="provSearch" placeholder="查找供应商">
       </div>
       <div id="providers"></div>
+      <div class="presets" id="provPresets"></div>
       <div class="provider-form">
         <div class="field"><label>id</label><div class="inp"><input id="provId" placeholder="deepseek"></div></div>
         <div class="field"><label>base_url</label><div class="inp"><input id="provBase" placeholder="https://api.deepseek.com/v1"></div></div>
         <div class="field"><label>模型（逗号分隔，可空）</label><div class="inp"><input id="provModels" placeholder="deepseek-chat,deepseek-reasoner"></div></div>
-        <div class="field"><label>key（可空）</label><div class="inp"><input id="provKey" type="password" placeholder="sk-…"></div></div>
-        <button class="primary" id="btnProvAdd" disabled>添加</button>
+        <div class="field"><label>Key（多号逗号隔开，可空）</label><div class="inp"><input id="provKey" type="password" placeholder="sk-...（多个用逗号隔开自动轮询）"></div></div>
+        <div class="prov-btns"><button class="primary" id="btnProvAdd" disabled>添加</button><button id="btnProvCancel" hidden>取消</button></div>
       </div>
-      <div class="hint" style="margin-top:8px">请求 model 填 <code>id/模型名</code> 走该上游；「模型」只用于列表展示，可留空。内置 quick 不需要填写。</div>
+      <div class="hint" style="margin-top:8px">点上方预设一键填充；多 Key 用逗号隔开自动轮询切换；客户端 model 填 <code>id/模型名</code>（或把常用供应商「设为默认」免写前缀）。</div>
     </div>
   </section>
 
@@ -812,10 +851,42 @@ async function api(path, body){
 }
 
 /* ---- providers ---- */
-let provData = [];
+const PROV_PRESETS = [
+  {name:'DeepSeek', id:'deepseek', base_url:'https://api.deepseek.com/v1', models:'deepseek-chat,deepseek-reasoner'},
+  {name:'OpenRouter', id:'openrouter', base_url:'https://openrouter.ai/api/v1', models:'anthropic/claude-sonnet-4,openai/gpt-4.1'},
+  {name:'硅基流动', id:'siliconflow', base_url:'https://api.siliconflow.cn/v1', models:'deepseek-ai/DeepSeek-V3,Qwen/Qwen2.5-Coder-32B-Instruct'},
+  {name:'智谱 GLM', id:'zhipu', base_url:'https://open.bigmodel.cn/api/paas/v4', models:'glm-4.5,glm-4.5-air'},
+  {name:'阿里百炼', id:'dashscope', base_url:'https://dashscope.aliyuncs.com/compatible-mode/v1', models:'qwen-max,qwen-coder-plus'},
+  {name:'Ollama 本地', id:'ollama', base_url:'http://127.0.0.1:11434/v1', models:'qwen2.5-coder:7b'},
+  {name:'自定义', id:'', base_url:'', models:''},
+];
+const KEY_PH_DEFAULT = 'sk-...（多个用逗号隔开自动轮询）';
+let provData = [], provDefault = 'quick', editingProvId = '';
+$('#provPresets').innerHTML = '<span class="plbl">一键预设：</span>'
+  + PROV_PRESETS.map((pr, i) => `<button type="button" class="preset" data-preset="${i}">${esc(pr.name)}</button>`).join('');
+function resetProvForm(){
+  editingProvId = '';
+  $('#provId').readOnly = false;
+  ['provId','provBase','provKey','provModels'].forEach(id => $('#'+id).value = '');
+  $('#provKey').placeholder = KEY_PH_DEFAULT;
+  $('#btnProvAdd').textContent = '添加';
+  $('#btnProvCancel').hidden = true;
+  updProvBtn();
+}
+$$('#provPresets [data-preset]').forEach(b => b.onclick = () => {
+  const pr = PROV_PRESETS[Number(b.dataset.preset)];
+  resetProvForm();
+  $('#provId').value = pr.id;
+  $('#provBase').value = pr.base_url;
+  $('#provModels').value = pr.models;
+  updProvBtn();
+  $(pr.id ? '#provKey' : '#provId').focus();
+});
+$('#btnProvCancel').onclick = resetProvForm;
 async function loadProviders(){
   const d = await api('/api/providers');
   provData = d.providers || [];
+  provDefault = d.default || 'quick';
   renderProviders();
 }
 function renderProviders(){
@@ -823,31 +894,69 @@ function renderProviders(){
   const list = provData.filter(p => !q || String(p.id).toLowerCase().includes(q));
   $('#providers').innerHTML = list.map(p => {
     const builtin = p.type === 'quick';
+    const isDef = p.id === provDefault;
     const models = (p.models || []).length;
+    const kc = Number(p.key_count || 0);
+    const keyInfo = kc > 1 ? ('已配置 ' + kc + ' 个 key（轮询）')
+      : ((kc === 1 || p.has_key || p.key) ? '已配置 key' : '未设置 key');
     const status = builtin ? '内置 Quick 桌面端'
-      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + ((p.has_key || p.key || (p.accounts && p.accounts.length)) ? '已配置 key' : '未设置 key'));
+      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + keyInfo);
+    const modelHtml = (p.models || []).length
+      ? (p.models || []).map(m => `<span class="mchip" data-copy="${esc(p.id + '/' + m)}" title="点击复制 ${esc(p.id + '/' + m)}">${esc(p.id + '/' + m)}</span>`).join('')
+      : `<code>${esc('未填（请求时填 ' + p.id + '/模型名）')}</code>`;
     return `<div class="listrow">
       <div class="ico" style="background:${builtin?'linear-gradient(135deg,#4f7cff,#8a5cf6)':'linear-gradient(135deg,#1f9d55,#5bd08a)'}">${esc(String(p.id||'?')[0].toUpperCase())}</div>
       <div class="meta"><div class="name">${esc(p.id)}</div><div class="sub">${esc(status)}</div></div>
+      ${isDef?'<span class="badge def">默认</span>':''}
       <span class="badge ${p.enabled===false?'':'ok'}">${builtin?'内置':(p.enabled===false?'已停用':'已启用')}</span>
       ${builtin?'':`<label class="switch"><input type="checkbox" data-tog="${esc(p.id)}" ${p.enabled!==false?'checked':''}><span class="track"></span></label>`}
       <button class="chev" data-exp="${esc(p.id)}">›</button>
     </div>
     <div class="provdetail" hidden>
-      base_url：<code>${esc(p.base_url || '-')}</code><br>
-      模型：<code>${esc((p.models || []).join(', ') || '未填（请求时用 id/模型名）')}</code>
-      ${builtin?'':`<br><button style="margin-top:8px" data-del="${esc(p.id)}">删除供应商</button>`}
+      ${builtin?'无需额外配置，请求 model 写 <code>smart</code> / <code>balanced</code> / <code>fast</code> 即可。':`base_url：<code>${esc(p.base_url || '-')}</code><br>模型（点击复制）：${modelHtml}`}
+      <div class="prov-acts">
+        ${(!isDef && p.enabled!==false)?`<button data-def="${esc(p.id)}">设为默认</button>`:''}
+        ${builtin?'':`<button data-edit="${esc(p.id)}">编辑</button>`}
+        ${builtin?'':`<button data-del="${esc(p.id)}">删除</button>`}
+      </div>
     </div>`;
   }).join('') || '<div class="hint">没有匹配的供应商。</div>';
   $$('#providers [data-exp]').forEach(b => b.onclick = () => {
     const d = b.closest('.listrow').nextElementSibling; if(d) d.hidden = !d.hidden;
   });
+  $$('#providers [data-copy]').forEach(c => c.onclick = () => {
+    const val = c.dataset.copy;
+    if(navigator.clipboard) navigator.clipboard.writeText(val);
+    const old = c.textContent; c.textContent = '已复制';
+    setTimeout(() => { c.textContent = old; }, 900);
+  });
   $$('#providers [data-tog]').forEach(i => i.onchange = async () => {
     await api('/api/providers/toggle', {id: i.dataset.tog, enabled: i.checked});
     loadProviders();
   });
+  $$('#providers [data-def]').forEach(b => b.onclick = async () => {
+    const r = await api('/api/providers/default', {id: b.dataset.def});
+    if(r.ok) loadProviders();
+    else alert(r.error || '设置默认失败');
+  });
+  $$('#providers [data-edit]').forEach(b => b.onclick = () => {
+    const p = provData.find(x => x.id === b.dataset.edit); if(!p) return;
+    editingProvId = p.id;
+    $('#provId').value = p.id;
+    $('#provId').readOnly = true;
+    $('#provBase').value = p.base_url || '';
+    $('#provModels').value = (p.models || []).join(', ');
+    $('#provKey').value = '';
+    $('#provKey').placeholder = '留空保留现有 Key，填写将覆盖';
+    $('#btnProvAdd').textContent = '保存';
+    $('#btnProvCancel').hidden = false;
+    updProvBtn();
+    $('.provider-form').scrollIntoView({behavior:'smooth', block:'nearest'});
+    $('#provBase').focus();
+  });
   $$('#providers [data-del]').forEach(b => b.onclick = async () => {
     if(await askConfirm('删除供应商', '确认删除 ' + b.dataset.del + '？', '删除')){
+      if(editingProvId === b.dataset.del) resetProvForm();
       await api('/api/providers/delete', {id: b.dataset.del}); loadProviders();
     }
   });
@@ -856,12 +965,11 @@ $('#provSearch').oninput = renderProviders;
 $('#btnProvAdd').onclick = async () => {
   const p = {id: $('#provId').value.trim(), base_url: $('#provBase').value.trim(),
              key: $('#provKey').value.trim(), type:'openai',
-             models: $('#provModels').value.split(',').map(s => s.trim()).filter(Boolean)};
+             models: $('#provModels').value.split(/[,，]/).map(s => s.trim()).filter(Boolean)};
   if(!p.id || !p.base_url){ alert('id 和 base_url 必填'); return; }
   const r = await api('/api/providers', p);
   if(r.ok){
-    ['provId','provBase','provKey','provModels'].forEach(id => $('#'+id).value='');
-    updProvBtn(); loadProviders();
+    resetProvForm(); loadProviders();
   }
   else alert(r.error || '添加失败');
 };
@@ -1218,6 +1326,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self._send({'ok': True, 'provider': STATE.toggle_provider(
                     str(b.get('id') or ''), bool(b.get('enabled')))})
+            except Exception as e:
+                return self._send({'ok': False, 'error': str(e)}, 400)
+        if self.path == '/api/providers/default':
+            try:
+                return self._send({'ok': True, 'default': STATE.set_default_provider(
+                    str(self._body().get('id') or ''))})
             except Exception as e:
                 return self._send({'ok': False, 'error': str(e)}, 400)
         if self.path == '/api/quit':

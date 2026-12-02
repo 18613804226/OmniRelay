@@ -347,11 +347,22 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 seen = LAST_CTX.get('v') or 0
                 ctx = min(int(seen), 200000) if seen else 32000
-            return self._json(200, {'object': 'list', 'data': [
+            model_list = [
                 {'id': MODEL, 'object': 'model', 'owned_by': 'quick-ws-reverse',
                  'context_length': ctx, 'max_model_len': ctx,
                  'context_window': ctx,
-                 'top_provider': {'context_length': ctx}}]})
+                 'top_provider': {'context_length': ctx}},
+            ]
+            for prov in (providers.load().get('providers') or []):
+                if prov.get('type') == 'openai' and prov.get('enabled') is not False:
+                    pid = str(prov.get('id') or '').strip()
+                    if not pid:
+                        continue
+                    for m in (prov.get('models') or []):
+                        ms = str(m or '').strip()
+                        if ms:
+                            model_list.append({'id': '%s/%s' % (pid, ms), 'object': 'model', 'owned_by': pid})
+            return self._json(200, {'object': 'list', 'data': model_list})
         if path == '/v1/stats':
             with _STATS_LOCK:
                 obj = dict(STATS)
