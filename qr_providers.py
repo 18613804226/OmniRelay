@@ -23,11 +23,39 @@ except Exception:
     BASE = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)
             else os.path.dirname(os.path.abspath(__file__)))
     FILE = os.path.join(BASE, 'quick-providers.json')
-DEFAULT = {'default': 'quick',
-           'providers': [{'id': 'quick', 'type': 'quick', 'label': 'Quick 桌面端'}]}
+try:
+    import qr_adapters
+except Exception:
+    qr_adapters = None
+
+DEFAULT_LIST = (qr_adapters.builtin_provider_entries() if qr_adapters is not None
+                else [{'id': 'quick', 'type': 'quick', 'label': 'Amazon Quick',
+                       'description': 'Amazon Quick 桌面端（Opus / Sonnet / Haiku）',
+                       'models': ['smart', 'balanced', 'fast']}])
+DEFAULT = {'default': 'quick', 'providers': copy.deepcopy(DEFAULT_LIST)}
 
 _CACHE_LOCK = threading.Lock()
 _CACHE = {'path': '', 'sig': None, 'data': None}
+
+
+def _merge_builtin_adapters(data):
+    builtins = (qr_adapters.builtin_provider_entries() if qr_adapters is not None
+                else copy.deepcopy(DEFAULT_LIST))
+    plist = list(data.get('providers') or [])
+    by_id = {p.get('id'): p for p in plist if isinstance(p, dict) and p.get('id')}
+    for b in builtins:
+        bid = b['id']
+        if bid not in by_id:
+            plist.insert(0, copy.deepcopy(b))
+        else:
+            existing = by_id[bid]
+            for k in ('type', 'kind', 'label', 'description', 'models'):
+                if not existing.get(k) and b.get(k):
+                    existing[k] = copy.deepcopy(b[k])
+    data['providers'] = plist
+    if not data.get('default'):
+        data['default'] = builtins[0]['id'] if builtins else 'quick'
+    return data
 
 
 def load():
@@ -43,17 +71,17 @@ def load():
             with open(FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict) and isinstance(data.get('providers'), list):
-                data.setdefault('default', 'quick')
+                _merge_builtin_adapters(data)
                 _CACHE['path'] = FILE
                 _CACHE['sig'] = sig
                 _CACHE['data'] = copy.deepcopy(data)
-                return data
+                return copy.deepcopy(data)
         except Exception:
             pass
         _CACHE['path'] = FILE
         _CACHE['sig'] = None
         _CACHE['data'] = None
-    return copy.deepcopy(DEFAULT)
+    return _merge_builtin_adapters(copy.deepcopy(DEFAULT))
 
 
 def save(data):
@@ -79,15 +107,28 @@ def save(data):
         _CACHE['data'] = None
 
 
+def active_provider(data=None):
+    """Return the single active client/provider dict (falling back to quick)."""
+    d = data if isinstance(data, dict) else load()
+    plist = d.get('providers') or []
+    target = str(d.get('default') or 'quick').strip()
+    for p in plist:
+        if p.get('id') == target and p.get('enabled') is not False:
+            return p
+    for p in plist:
+        if p.get('id') == 'quick':
+            return p
+    return plist[0] if plist else {'id': 'quick', 'type': 'quick', 'label': 'Amazon Quick'}
+
+
 def resolve(model):
-    """返回 (provider, model)；没有匹配的 openai provider 时返回 (None, model)。"""
-    data = load()
-    pid, rest = (model or '').split('/', 1) if '/' in (model or '') else (data.get('default'), model)
-    for p in data['providers']:
-        if p.get('id') == pid:
-            if p.get('enabled') is False:
-                return None, model
-            if p.get('type') == 'openai':
-                return p, rest or model
-            return None, model
-    return None, model
+    """Strict single-active routing: only route to the currently active target."""
+    active = active_provider()
+    m = str(model or '')
+    if active.get('type') == 'openai':
+        prefix = str(active.get('id') or '').strip() + '/'
+        if prefix != '/' and m.startswith(prefix):
+            clean = m[len(prefix):]
+            return active, clean or m
+        return active, m
+    return None, m

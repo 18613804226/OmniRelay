@@ -1239,6 +1239,26 @@ def selftest():
             got_p, got_m = _prov.resolve('ds/deepseek-chat')
             check('qr_providers save/load/resolve roundtrip',
                   got_p is not None and got_p.get('key') == 'sk-1' and got_m == 'deepseek-chat')
+            import qr_adapters as _qa_adp
+            adp_ids = [a.id for a in _qa_adp.list_adapters()]
+            det_map = _qa_adp.detect_all()
+            check('qr_adapters registers quick and detect_all returns status',
+                  'quick' in adp_ids
+                  and isinstance(det_map.get('quick', {}).get('ready'), bool)
+                  and bool(det_map.get('quick', {}).get('status')))
+            _prov.save({'default': 'quick', 'providers': [
+                {'id': 'quick', 'type': 'quick'},
+                {'id': 'ds', 'type': 'openai', 'base_url': 'https://api.deepseek.com/v1', 'key': 'sk-1'},
+                {'id': 'openrouter', 'type': 'openai', 'base_url': 'https://openrouter.ai/api/v1',
+                 'key': 'sk-or', 'models': ['anthropic/claude-sonnet-4']},
+            ]})
+            p_idle, m_idle = _prov.resolve('ds/deepseek-chat')
+            _prov.save({'default': 'openrouter', 'providers': _prov.load()['providers']})
+            p_or, m_or = _prov.resolve('anthropic/claude-sonnet-4')
+            check('qr_providers strict single-active routing & slash model preservation',
+                  p_idle is None and m_idle == 'ds/deepseek-chat'
+                  and p_or is not None and p_or.get('id') == 'openrouter'
+                  and m_or == 'anthropic/claude-sonnet-4')
             import qr_ui as _qui
             _prov.save({'default': 'quick', 'providers': [{'id': 'quick', 'type': 'quick'}]})
             added = _qui.STATE.add_provider({
@@ -1247,6 +1267,7 @@ def selftest():
             })
             pub = _qui.STATE.providers_public()
             ds_pub = next((x for x in pub['providers'] if x['id'] == 'ds'), {})
+            qk_pub = next((x for x in pub['providers'] if x['id'] == 'quick'), {})
             _qui.STATE.add_provider({
                 'id': 'ds', 'type': 'openai', 'base_url': 'https://api.deepseek.com/v1',
                 'key': '', 'models': ['deepseek-chat', 'deepseek-reasoner'],
@@ -1255,11 +1276,12 @@ def selftest():
             after_def = _prov.load()
             _qui.STATE.del_provider('ds')
             after_del = _prov.load()
-            check('qr_ui provider multi-key split, mask, preserve on edit, and default fallback',
+            check('qr_ui provider multi-key split, mask, preserve on edit, detect, and default fallback',
                   len(added.get('accounts') or []) == 2
                   and ds_pub.get('key_count') == 2
                   and not ds_pub.get('key')
                   and all(not a.get('key') for a in ds_pub.get('accounts') or [])
+                  and isinstance((qk_pub.get('detect') or {}).get('ready'), bool)
                   and after_def.get('default') == 'ds'
                   and len(next(x for x in after_def['providers'] if x['id'] == 'ds').get('accounts') or []) == 2
                   and after_del.get('default') == 'quick')

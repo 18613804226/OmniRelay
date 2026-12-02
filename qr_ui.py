@@ -20,6 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import qr_adapters
 import qr_common
 import qr_icons
 import qr_providers
@@ -335,22 +336,38 @@ class State:
 
     def providers_public(self):
         data = qr_providers.load()
+        detected = qr_adapters.detect_all()
         out = dict(data)
+        out['default'] = qr_providers.active_provider(data).get('id') or 'quick'
         masked = []
         for p in data.get('providers') or []:
             item = dict(p)
-            has_key = bool(item.get('key'))
-            key_count = 1 if has_key else 0
-            if 'key' in item:
-                item['key'] = ''
-            if isinstance(item.get('accounts'), list):
-                accs = item['accounts']
-                non_empty = [a for a in accs if bool((a or {}).get('key'))]
-                has_key = has_key or bool(non_empty)
-                key_count = len(non_empty) if accs else key_count
-                item['accounts'] = [{'has_key': bool((a or {}).get('key'))} for a in accs]
-            item['has_key'] = has_key
-            item['key_count'] = key_count
+            ad = qr_adapters.get_adapter(item.get('id'))
+            if ad is not None:
+                item['kind'] = ad.kind
+                item['name'] = ad.name
+                item['description'] = ad.description
+                item['badge_char'] = ad.badge_char
+                item['accent'] = ad.accent
+                item['detect'] = detected.get(ad.id) or {'ready': False, 'status': '未知', 'detail': ''}
+                if not item.get('models'):
+                    item['models'] = list(ad.default_models)
+                item['has_key'] = bool(item['detect'].get('ready'))
+                item['key_count'] = 1 if item['has_key'] else 0
+            else:
+                item['kind'] = 'openai'
+                has_key = bool(item.get('key'))
+                key_count = 1 if has_key else 0
+                if 'key' in item:
+                    item['key'] = ''
+                if isinstance(item.get('accounts'), list):
+                    accs = item['accounts']
+                    non_empty = [a for a in accs if bool((a or {}).get('key'))]
+                    has_key = has_key or bool(non_empty)
+                    key_count = len(non_empty) if accs else key_count
+                    item['accounts'] = [{'has_key': bool((a or {}).get('key'))} for a in accs]
+                item['has_key'] = has_key
+                item['key_count'] = key_count
             masked.append(item)
         out['providers'] = masked
         return out
@@ -575,6 +592,14 @@ body.dark .opt .name{color:#dbe2f0}
 .badge.def{color:var(--accent);border-color:rgba(79,124,255,.35);background:rgba(79,124,255,.08)}
 .prov-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 .prov-acts button{height:28px;font-size:11.5px;padding:0 10px}
+.prov-acts-top{display:flex;gap:8px;align-items:center}
+.prov-acts-top button{height:30px;font-size:12px;padding:0 11px}
+.listrow.active{background:rgba(79,124,255,.06);border-left:3px solid var(--accent);padding-left:10px;border-radius:10px}
+body.dark .listrow.active{background:rgba(91,139,255,.11)}
+.active-pill{color:var(--ok);border-color:rgba(31,157,85,.4);background:rgba(31,157,85,.09);font-weight:600}
+.switch-btn{height:30px;font-size:12px;padding:0 12px}
+.custom-api-box{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line)}
+.badge.warn{color:var(--warn);border-color:rgba(181,71,8,.35)}
 .mchip{display:inline-block;cursor:pointer;margin:2px 4px 2px 0;padding:1px 7px;border-radius:6px;background:var(--bg);border:1px solid var(--line);font:11.5px ui-monospace,Consolas,monospace;color:var(--ink)}
 .mchip:hover{border-color:var(--accent);color:var(--accent)}
 table.req{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
@@ -605,7 +630,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
     <nav class="tabs">
       <button data-tab="overview" class="on">概览</button>
       <button data-tab="config">配置</button>
-      <button data-tab="providers">供应商</button>
+      <button data-tab="providers">客户端</button>
       <button data-tab="usage">用量</button>
       <button data-tab="help">说明</button>
     </nav>
@@ -678,19 +703,25 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
   <section id="tab-providers" hidden>
     <div class="panel">
       <div class="prov-head">
-        <h2 style="margin:0">供应商</h2>
-        <input class="prov-search" id="provSearch" placeholder="查找供应商">
+        <h2 style="margin:0">反代客户端</h2>
+        <div class="prov-acts-top">
+          <button id="btnProvRefresh">刷新状态</button>
+          <button id="btnShowAddApi">+ 添加自定义 API</button>
+        </div>
       </div>
       <div id="providers"></div>
-      <div class="presets" id="provPresets"></div>
-      <div class="provider-form">
-        <div class="field"><label>id</label><div class="inp"><input id="provId" placeholder="deepseek"></div></div>
-        <div class="field"><label>base_url</label><div class="inp"><input id="provBase" placeholder="https://api.deepseek.com/v1"></div></div>
-        <div class="field"><label>模型（逗号分隔，可空）</label><div class="inp"><input id="provModels" placeholder="deepseek-chat,deepseek-reasoner"></div></div>
-        <div class="field"><label>Key（多号逗号隔开，可空）</label><div class="inp"><input id="provKey" type="password" placeholder="sk-...（多个用逗号隔开自动轮询）"></div></div>
-        <div class="prov-btns"><button class="primary" id="btnProvAdd" disabled>添加</button><button id="btnProvCancel" hidden>取消</button></div>
+      <div class="custom-api-box" id="customApiBox" hidden>
+        <div class="presets" id="provPresets"></div>
+        <div class="provider-form">
+          <div class="field"><label>id</label><div class="inp"><input id="provId" placeholder="deepseek"></div></div>
+          <div class="field"><label>base_url</label><div class="inp"><input id="provBase" placeholder="https://api.deepseek.com/v1"></div></div>
+          <div class="field"><label>模型（逗号分隔，可空）</label><div class="inp"><input id="provModels" placeholder="deepseek-chat,deepseek-reasoner"></div></div>
+          <div class="field"><label>Key（多号逗号隔开，可空）</label><div class="inp"><input id="provKey" type="password" placeholder="sk-...（多个用逗号隔开自动轮询）"></div></div>
+          <div class="prov-btns"><button class="primary" id="btnProvAdd" disabled>保存</button><button id="btnProvCancel">取消</button></div>
+        </div>
+        <div class="hint" style="margin-top:8px">点上方预设一键填充；多 Key 用逗号隔开自动轮询；保存后在上方点「切换到它」即可反代。</div>
       </div>
-      <div class="hint" style="margin-top:8px">点上方预设一键填充；多 Key 用逗号隔开自动轮询切换；客户端 model 填 <code>id/模型名</code>（或把常用供应商「设为默认」免写前缀）。</div>
+      <div class="hint" style="margin-top:10px">单选切换：同一时间只反代「当前反代」那一个客户端；切换后立即生效，编码 Agent 无需修改地址和配置。</div>
     </div>
   </section>
 
@@ -864,25 +895,34 @@ const KEY_PH_DEFAULT = 'sk-...（多个用逗号隔开自动轮询）';
 let provData = [], provDefault = 'quick', editingProvId = '';
 $('#provPresets').innerHTML = '<span class="plbl">一键预设：</span>'
   + PROV_PRESETS.map((pr, i) => `<button type="button" class="preset" data-preset="${i}">${esc(pr.name)}</button>`).join('');
-function resetProvForm(){
+function resetProvForm(keepOpen){
   editingProvId = '';
   $('#provId').readOnly = false;
   ['provId','provBase','provKey','provModels'].forEach(id => $('#'+id).value = '');
   $('#provKey').placeholder = KEY_PH_DEFAULT;
-  $('#btnProvAdd').textContent = '添加';
-  $('#btnProvCancel').hidden = true;
+  $('#btnProvAdd').textContent = '保存';
+  if(!keepOpen) $('#customApiBox').hidden = true;
   updProvBtn();
 }
 $$('#provPresets [data-preset]').forEach(b => b.onclick = () => {
   const pr = PROV_PRESETS[Number(b.dataset.preset)];
-  resetProvForm();
+  resetProvForm(true);
+  $('#customApiBox').hidden = false;
   $('#provId').value = pr.id;
   $('#provBase').value = pr.base_url;
   $('#provModels').value = pr.models;
   updProvBtn();
   $(pr.id ? '#provKey' : '#provId').focus();
 });
-$('#btnProvCancel').onclick = resetProvForm;
+$('#btnShowAddApi').onclick = () => {
+  const box = $('#customApiBox');
+  if(!box.hidden && !editingProvId){ box.hidden = true; return; }
+  resetProvForm(true);
+  box.hidden = false;
+  $('#provId').focus();
+};
+$('#btnProvRefresh').onclick = loadProviders;
+$('#btnProvCancel').onclick = () => resetProvForm(false);
 async function loadProviders(){
   const d = await api('/api/providers');
   provData = d.providers || [];
@@ -890,37 +930,45 @@ async function loadProviders(){
   renderProviders();
 }
 function renderProviders(){
-  const q = ($('#provSearch').value || '').trim().toLowerCase();
-  const list = provData.filter(p => !q || String(p.id).toLowerCase().includes(q));
-  $('#providers').innerHTML = list.map(p => {
-    const builtin = p.type === 'quick';
-    const isDef = p.id === provDefault;
-    const models = (p.models || []).length;
+  $('#providers').innerHTML = provData.map(p => {
+    const isDesktop = (p.kind === 'desktop') || (p.type !== 'openai');
+    const isActive = p.id === provDefault;
+    const modelsList = p.models || [];
     const kc = Number(p.key_count || 0);
-    const keyInfo = kc > 1 ? ('已配置 ' + kc + ' 个 key（轮询）')
-      : ((kc === 1 || p.has_key || p.key) ? '已配置 key' : '未设置 key');
-    const status = builtin ? '内置 Quick 桌面端'
-      : ((models ? models + ' 个模型' : '模型未填') + ' · ' + keyInfo);
-    const modelHtml = (p.models || []).length
-      ? (p.models || []).map(m => `<span class="mchip" data-copy="${esc(p.id + '/' + m)}" title="点击复制 ${esc(p.id + '/' + m)}">${esc(p.id + '/' + m)}</span>`).join('')
-      : `<code>${esc('未填（请求时填 ' + p.id + '/模型名）')}</code>`;
-    return `<div class="listrow">
-      <div class="ico" style="background:${builtin?'linear-gradient(135deg,#4f7cff,#8a5cf6)':'linear-gradient(135deg,#1f9d55,#5bd08a)'}">${esc(String(p.id||'?')[0].toUpperCase())}</div>
-      <div class="meta"><div class="name">${esc(p.id)}</div><div class="sub">${esc(status)}</div></div>
-      ${isDef?'<span class="badge def">默认</span>':''}
-      <span class="badge ${p.enabled===false?'':'ok'}">${builtin?'内置':(p.enabled===false?'已停用':'已启用')}</span>
-      ${builtin?'':`<label class="switch"><input type="checkbox" data-tog="${esc(p.id)}" ${p.enabled!==false?'checked':''}><span class="track"></span></label>`}
+    let sub = '', statusBadge = '';
+    if(isDesktop){
+      const dt = p.detect || {};
+      const ready = !!dt.ready;
+      sub = (p.description || '本地桌面客户端') + (modelsList.length ? (' · 模型 ' + modelsList.join(' / ')) : '');
+      statusBadge = `<span class="badge ${ready?'ok':'warn'}">${esc(dt.status || (ready?'凭据就绪':'未检测到登录'))}</span>`;
+    }else{
+      const keyInfo = kc > 1 ? ('已配置 ' + kc + ' 个 key（轮询）')
+        : ((kc === 1 || p.has_key || p.key) ? '已配置 key' : '未设置 key');
+      sub = '自定义 API · ' + (modelsList.length ? (modelsList.length + ' 个模型') : '未填模型') + ' · ' + keyInfo;
+      statusBadge = `<span class="badge">${esc('API')}</span>`;
+    }
+    const avatarBg = p.accent || (isDesktop ? 'linear-gradient(135deg,#4f7cff,#8a5cf6)' : 'linear-gradient(135deg,#1f9d55,#5bd08a)');
+    const avatarTxt = esc(p.badge_char || String(p.id||'?')[0].toUpperCase());
+    const dispName = esc(p.name || p.label || p.id);
+    const modelHtml = modelsList.length
+      ? modelsList.map(m => `<span class="mchip" data-copy="${esc(m)}" title="点击复制 ${esc(m)}">${esc(m)}</span>`).join('')
+      : '<code>未填（沿用客户端请求 model）</code>';
+    const detailHtml = isDesktop
+      ? `状态说明：<code>${esc((p.detect && p.detect.detail) || '-')}</code><br>支持模型：${modelHtml}`
+      : `base_url：<code>${esc(p.base_url || '-')}</code><br>模型（点击复制）：${modelHtml}
+         <div class="prov-acts">
+           <button data-edit="${esc(p.id)}">编辑</button>
+           <button data-del="${esc(p.id)}">删除</button>
+         </div>`;
+    return `<div class="listrow ${isActive?'active':''}">
+      <div class="ico" style="background:${avatarBg}">${avatarTxt}</div>
+      <div class="meta"><div class="name">${dispName}</div><div class="sub">${esc(sub)}</div></div>
+      ${statusBadge}
+      ${isActive ? '<span class="badge active-pill">● 当前反代</span>' : `<button class="primary switch-btn" data-def="${esc(p.id)}">切换到它</button>`}
       <button class="chev" data-exp="${esc(p.id)}">›</button>
     </div>
-    <div class="provdetail" hidden>
-      ${builtin?'无需额外配置，请求 model 写 <code>smart</code> / <code>balanced</code> / <code>fast</code> 即可。':`base_url：<code>${esc(p.base_url || '-')}</code><br>模型（点击复制）：${modelHtml}`}
-      <div class="prov-acts">
-        ${(!isDef && p.enabled!==false)?`<button data-def="${esc(p.id)}">设为默认</button>`:''}
-        ${builtin?'':`<button data-edit="${esc(p.id)}">编辑</button>`}
-        ${builtin?'':`<button data-del="${esc(p.id)}">删除</button>`}
-      </div>
-    </div>`;
-  }).join('') || '<div class="hint">没有匹配的供应商。</div>';
+    <div class="provdetail" hidden>${detailHtml}</div>`;
+  }).join('') || '<div class="hint">暂无可用客户端。</div>';
   $$('#providers [data-exp]').forEach(b => b.onclick = () => {
     const d = b.closest('.listrow').nextElementSibling; if(d) d.hidden = !d.hidden;
   });
@@ -930,18 +978,15 @@ function renderProviders(){
     const old = c.textContent; c.textContent = '已复制';
     setTimeout(() => { c.textContent = old; }, 900);
   });
-  $$('#providers [data-tog]').forEach(i => i.onchange = async () => {
-    await api('/api/providers/toggle', {id: i.dataset.tog, enabled: i.checked});
-    loadProviders();
-  });
   $$('#providers [data-def]').forEach(b => b.onclick = async () => {
     const r = await api('/api/providers/default', {id: b.dataset.def});
-    if(r.ok) loadProviders();
-    else alert(r.error || '设置默认失败');
+    if(r.ok){ loadProviders(); refresh(); }
+    else alert(r.error || '切换失败');
   });
   $$('#providers [data-edit]').forEach(b => b.onclick = () => {
     const p = provData.find(x => x.id === b.dataset.edit); if(!p) return;
     editingProvId = p.id;
+    $('#customApiBox').hidden = false;
     $('#provId').value = p.id;
     $('#provId').readOnly = true;
     $('#provBase').value = p.base_url || '';
@@ -949,19 +994,17 @@ function renderProviders(){
     $('#provKey').value = '';
     $('#provKey').placeholder = '留空保留现有 Key，填写将覆盖';
     $('#btnProvAdd').textContent = '保存';
-    $('#btnProvCancel').hidden = false;
     updProvBtn();
-    $('.provider-form').scrollIntoView({behavior:'smooth', block:'nearest'});
+    $('#customApiBox').scrollIntoView({behavior:'smooth', block:'nearest'});
     $('#provBase').focus();
   });
   $$('#providers [data-del]').forEach(b => b.onclick = async () => {
-    if(await askConfirm('删除供应商', '确认删除 ' + b.dataset.del + '？', '删除')){
-      if(editingProvId === b.dataset.del) resetProvForm();
-      await api('/api/providers/delete', {id: b.dataset.del}); loadProviders();
+    if(await askConfirm('删除自定义 API', '确认删除 ' + b.dataset.del + '？', '删除')){
+      if(editingProvId === b.dataset.del) resetProvForm(false);
+      await api('/api/providers/delete', {id: b.dataset.del}); loadProviders(); refresh();
     }
   });
 }
-$('#provSearch').oninput = renderProviders;
 $('#btnProvAdd').onclick = async () => {
   const p = {id: $('#provId').value.trim(), base_url: $('#provBase').value.trim(),
              key: $('#provKey').value.trim(), type:'openai',
@@ -969,9 +1012,9 @@ $('#btnProvAdd').onclick = async () => {
   if(!p.id || !p.base_url){ alert('id 和 base_url 必填'); return; }
   const r = await api('/api/providers', p);
   if(r.ok){
-    resetProvForm(); loadProviders();
+    resetProvForm(false); loadProviders();
   }
-  else alert(r.error || '添加失败');
+  else alert(r.error || '保存失败');
 };
 function updProvBtn(){
   const ok = !!$('#provId').value.trim() && !!$('#provBase').value.trim();
@@ -1014,7 +1057,7 @@ async function refresh(){
     const rm = s.resolved_model ? (' · 模型 ' + shortModel(s.resolved_model)) : '';
     const cp = cachePct(s.cache_read_tokens, s.cache_write_tokens);
     const ch = cp ? (' · 缓存命中 ' + cp) : '';
-    $('#ovSub').textContent = '本地 OpenAI 兼容中继 · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
+    $('#ovSub').textContent = '当前反代：' + (r.active_target || 'Amazon Quick') + ' · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
     $('#ovBadge').textContent = running ? '在线' : '离线';
     $('#ovBadge').classList.toggle('ok', running);
     $('#srvPid').textContent = running ? String(r.pid || '-') : '-';
@@ -1263,9 +1306,13 @@ class Handler(BaseHTTPRequestHandler):
                 proc = STATE.proc
             run = bool(proc and proc.poll() is None)
             port = STATE._ws_port()
+            act = qr_providers.active_provider()
+            ad = qr_adapters.get_adapter(act.get('id'))
+            active_name = ad.name if ad else (act.get('label') or act.get('id') or 'Amazon Quick')
             return self._send({'running': run, 'pid': (proc.pid if run else 0),
                                'port_busy': True if run else STATE._port_busy(port),
-                               'port': port, 'version': VERSION})
+                               'port': port, 'version': VERSION,
+                               'active_target': active_name})
         if path == '/api/log':
             qs = parse_qs(u.query)
             if 'since' in qs:

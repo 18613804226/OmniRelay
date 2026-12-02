@@ -347,22 +347,21 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 seen = LAST_CTX.get('v') or 0
                 ctx = min(int(seen), 200000) if seen else 32000
-            model_list = [
+            active = providers.active_provider()
+            if active.get('type') == 'openai':
+                pid = str(active.get('id') or '').strip()
+                models = [str(m or '').strip() for m in (active.get('models') or []) if str(m or '').strip()]
+                if models:
+                    model_list = [{'id': m, 'object': 'model', 'owned_by': pid} for m in models]
+                else:
+                    model_list = [{'id': pid or MODEL, 'object': 'model', 'owned_by': pid or 'openai'}]
+                return self._json(200, {'object': 'list', 'data': model_list})
+            return self._json(200, {'object': 'list', 'data': [
                 {'id': MODEL, 'object': 'model', 'owned_by': 'quick-ws-reverse',
                  'context_length': ctx, 'max_model_len': ctx,
                  'context_window': ctx,
                  'top_provider': {'context_length': ctx}},
-            ]
-            for prov in (providers.load().get('providers') or []):
-                if prov.get('type') == 'openai' and prov.get('enabled') is not False:
-                    pid = str(prov.get('id') or '').strip()
-                    if not pid:
-                        continue
-                    for m in (prov.get('models') or []):
-                        ms = str(m or '').strip()
-                        if ms:
-                            model_list.append({'id': '%s/%s' % (pid, ms), 'object': 'model', 'owned_by': pid})
-            return self._json(200, {'object': 'list', 'data': model_list})
+            ]})
         if path == '/v1/stats':
             with _STATS_LOCK:
                 obj = dict(STATS)
@@ -508,8 +507,9 @@ class Handler(BaseHTTPRequestHandler):
         import urllib.request
         body = dict(payload)
         model = str(body.get('model') or '')
-        if '/' in model:
-            body['model'] = model.split('/', 1)[1]
+        pid_prefix = str(prov.get('id') or '').strip() + '/'
+        if pid_prefix != '/' and model.startswith(pid_prefix):
+            body['model'] = model[len(pid_prefix):]
         url = str(prov.get('base_url') or '').rstrip('/') + '/chat/completions'
         data = jdump(body).encode('utf-8')
         accounts = prov.get('accounts')

@@ -31,7 +31,7 @@ echo python = %PY%
 echo.
 
 echo [1/4] syntax check ...
-"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_magpie.py" "%~dp0qr_ws.py" "%~dp0qr_workspace.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_icons.py" "%~dp0qr_ui.py"
+"%PY%" -m py_compile "%~dp0quick_proxy.py" "%~dp0qr_runtime.py" "%~dp0qr_common.py" "%~dp0qr_auth.py" "%~dp0qr_magpie.py" "%~dp0qr_ws.py" "%~dp0qr_workspace.py" "%~dp0qr_diagnostics.py" "%~dp0qr_protocols.py" "%~dp0qr_agents.py" "%~dp0qr_providers.py" "%~dp0qr_adapters.py" "%~dp0qr_icons.py" "%~dp0qr_ui.py"
 if errorlevel 1 (
   echo [ERROR] syntax error, see the line number above.
   pause
