@@ -1223,6 +1223,14 @@ def mg_coerce_value(spec, val, depth=0, fill_required=False, root=None):
 _MG_ARG_ALIASES = {
     'pattern': ('patterns', 'query', 'search', 'regex', 'regexp', 'keyword', 'text', 'q'),
     'path': ('file', 'filepath', 'file_path', 'filename', 'file_name', 'dir', 'directory'),
+    'filepath': ('path', 'file', 'file_path', 'filename', 'file_name', 'target_file'),
+    'file_path': ('path', 'file', 'filepath', 'filename', 'file_name', 'target_file'),
+    'oldstring': ('old_string', 'old_str', 'old_text'),
+    'old_string': ('oldstring', 'old_str', 'old_text'),
+    'newstring': ('new_string', 'new_str', 'new_text'),
+    'new_string': ('newstring', 'new_str', 'new_text'),
+    'limit': ('max_lines', 'maxlines', 'lines', 'line_count'),
+    'offset': ('start_line', 'startline', 'from_line', 'line'),
     'content': ('contents', 'text', 'data', 'body'),
     'command': ('cmd', 'script'),
     'query': ('q', 'search', 'text'),
@@ -1230,8 +1238,21 @@ _MG_ARG_ALIASES = {
 }
 
 
+def _mg_can_rescue_value(prop_spec, val):
+    typ = prop_spec.get('type') if isinstance(prop_spec, dict) else None
+    if typ == 'string':
+        return isinstance(val, str) and bool(val.strip())
+    if typ in ('integer', 'number'):
+        if isinstance(val, bool):
+            return False
+        if isinstance(val, (int, float)):
+            return True
+        return isinstance(val, str) and bool(_MG_NUM_RE.match(val.strip()))
+    return False
+
+
 def _mg_rescue_missing(schema, args):
-    """必填字段整个缺失、但参数里有同名不同键的值时，把它挪过去。
+    """必填或可选字段缺失、但参数里有已知别名的值时，把它挪过去。
 
     返回 (修好的参数, [(来源键, 目标键), ...])。不确定的情况一律不动：宁可让
     客户端报错，也不能把 old/new 这类成对的参数张冠李戴。
@@ -1242,28 +1263,30 @@ def _mg_rescue_missing(schema, args):
     required = schema.get('required')
     required = [k for k in required if isinstance(k, str)] if isinstance(required, list) else []
     out = dict(args)
-    spare = [(k, v) for k, v in out.items()
-             if k not in props and isinstance(v, str) and v.strip()]
-    missing = [k for k in required if out.get(k) is None]
+    spare = [(k, v) for k, v in out.items() if k not in props]
     moves = []       # [(目标键, (来源键, 值))]
-    if not missing or not spare:
-        return args, []
-    if len(missing) == 1 and len(spare) == 1:
-        key = missing[0]
+
+    for key, pk in props.items():
+        if out.get(key) is not None or not isinstance(pk, dict):
+            continue
+        aliases = _MG_ARG_ALIASES.get(key.lower(), ())
+        if not aliases:
+            continue
+        hit = next((x for x in spare if x[0].lower() in aliases and _mg_can_rescue_value(pk, x[1])), None)
+        if hit:
+            moves.append((key, hit))
+            spare.remove(hit)
+
+    still_missing = [k for k in required if out.get(k) is None and all(mk != k for mk, _ in moves)]
+    spare_str = [(k, v) for k, v in spare if isinstance(v, str) and v.strip()]
+    if len(still_missing) == 1 and len(spare_str) == 1:
+        key = still_missing[0]
         pk = props.get(key)
-        if not isinstance(pk, dict) or pk.get('type') != 'string':
-            return args, []
-        moves.append((key, spare[0]))
-    else:
-        for key in missing:
-            pk = props.get(key)
-            if not isinstance(pk, dict) or pk.get('type') != 'string':
-                continue
-            aliases = _MG_ARG_ALIASES.get(key.lower(), ())
-            hit = next((x for x in spare if x[0].lower() in aliases), None)
-            if hit:
-                moves.append((key, hit))
-                spare.remove(hit)
+        if isinstance(pk, dict) and pk.get('type') == 'string':
+            moves.append((key, spare_str[0]))
+
+    if not moves:
+        return args, []
     for key, (src, val) in moves:
         out.pop(src, None)
         out[key] = val
@@ -1273,20 +1296,20 @@ def _mg_rescue_missing(schema, args):
 def mg_fix_call_arguments(schemas, name, args):
     """按 schema 回修参数，返回 (可发出去的参数, 修不好的问题)。
 
+    先做别名键回救，再按 schema 做类型强转（例如 max_lines:"20" -> limit:20）。
     只有「修完还是不合 schema」的部分才算问题：已经修好的调用客户端能正常执行，
     再让模型重发一轮纯属白烧 token（客户端连续三次非法参数会直接中止整轮）。
-    顶层校验挑不出的嵌套偏差（question 的 options）也在这里一并修掉。
     """
     schema = schemas.get(name)
     if not isinstance(schema, dict):
         return args, []
-    fixed = mg_coerce_value(schema, args, root=schema)
-    if fixed != args:
-        log('coerced tool arguments: %s' % name)
-    fixed, moves = _mg_rescue_missing(schema, fixed)
+    rescued, moves = _mg_rescue_missing(schema, args)
     if moves:
         log('rescued tool arguments: %s (%s)'
             % (name, ', '.join('%s -> %s' % (s, d) for s, d in moves)))
+    fixed = mg_coerce_value(schema, rescued, root=schema)
+    if fixed != rescued:
+        log('coerced tool arguments: %s' % name)
     problems = mg_validate_call_arguments(schemas, name, fixed)
     if problems:
         log('invalid tool arguments: %s %s' % (name, _js_json(fixed)[:300]))

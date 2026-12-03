@@ -150,6 +150,42 @@ def selftest():
     out = s.push('答 <sources>[1](mem://a) [2](mem://b)</sources> 案') + s.end()
     check('a citations-only <sources> block is stripped', out == '答  案', repr(out))
 
+    import qr_magpie as _mg
+    fix_schemas = {
+        'read': {
+            'type': 'object',
+            'required': ['filePath'],
+            'properties': {
+                'filePath': {'type': 'string'},
+                'offset': {'type': 'integer'},
+                'limit': {'type': 'integer'},
+            },
+        },
+        'edit': {
+            'type': 'object',
+            'required': ['filePath', 'oldString', 'newString'],
+            'properties': {
+                'filePath': {'type': 'string'},
+                'oldString': {'type': 'string'},
+                'newString': {'type': 'string'},
+            },
+        },
+    }
+    fixed_r, probs_r = _mg.mg_fix_call_arguments(
+        fix_schemas, 'read',
+        {'path': r'D:\work\app\users-screen.tsx', 'offset': 355, 'max_lines': '20'})
+    check('mg_fix_call_arguments rescues read path->filePath and max_lines->limit',
+          probs_r == []
+          and fixed_r == {'filePath': r'D:\work\app\users-screen.tsx', 'offset': 355, 'limit': 20},
+          repr((fixed_r, probs_r)))
+    fixed_e, probs_e = _mg.mg_fix_call_arguments(
+        fix_schemas, 'edit',
+        {'path': 'a.ts', 'old_str': 'foo', 'new_str': 'bar'})
+    check('mg_fix_call_arguments rescues edit path/old_str/new_str aliases',
+          probs_e == []
+          and fixed_e == {'filePath': 'a.ts', 'oldString': 'foo', 'newString': 'bar'},
+          repr((fixed_e, probs_e)))
+
     # ---- 工具协议走正文（上游：没有 client-tool 通道，只能放进 user_message.text）；
     # 客户端的 system 文本 + Calling context 走 custom_prompt（translate.mjs setInstructions）----
     frame = build_user_message('body ' + tip, {'url': 'wss://x/?workingSessionId=s'}, 's', [], 'smart',
