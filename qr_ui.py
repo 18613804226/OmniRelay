@@ -1068,7 +1068,9 @@ async function refresh(){
     const rm = s.resolved_model ? (' · 模型 ' + shortModel(s.resolved_model)) : '';
     const cp = cachePct(s.cache_read_tokens, s.cache_write_tokens);
     const ch = cp ? (' · 缓存命中 ' + cp) : '';
-    $('#ovSub').textContent = '当前反代：' + (r.active_target || 'Amazon Quick') + ' · ' + (running ? ('运行中 http://' + displayHost() + ':' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
+    const bindH = String(cfg.QUICK_WS_HOST || '127.0.0.1').trim() || '127.0.0.1';
+    const bindNote = (bindH === '0.0.0.0' || bindH === '::') ? ' · 监听 ' + bindH + '（局域网用本机 IP 访问）' : '';
+    $('#ovSub').textContent = '当前反代：' + (r.active_target || 'Amazon Quick') + ' · ' + (running ? ('运行中 http://' + displayHost() + ':' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + bindNote + rm + ch) : '未启动');
     $('#ovBadge').textContent = running ? '在线' : '离线';
     $('#ovBadge').classList.toggle('ok', running);
     $('#srvPid').textContent = running ? String(r.pid || '-') : '-';
