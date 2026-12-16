@@ -11,6 +11,9 @@ rem ---------------------------------------------------------------
 setlocal
 cd /d "%~dp0"
 
+rem Listen address: 127.0.0.1 = this machine only, 0.0.0.0 = reachable from
+rem other LAN devices (allow the port through Windows Firewall first).
+if not defined QUICK_WS_HOST      set "QUICK_WS_HOST=127.0.0.1"
 if not defined QUICK_WS_PORT      set "QUICK_WS_PORT=8767"
 if not defined QUICK_WS_TIMEOUT   set "QUICK_WS_TIMEOUT=120000"
 if not defined QUICK_MAX_PROMPT   set "QUICK_MAX_PROMPT=64000"
@@ -87,6 +90,7 @@ if not defined PY (
 )
 
 echo python    = %PY%
+echo host      = %QUICK_WS_HOST%
 echo port      = %QUICK_WS_PORT%
 echo workspace = %QUICK_WORKSPACE% (empty = no file inlining, model uses read)
 echo inject    = %QUICK_NO_INJECT%   (0 = on, 1 = off)

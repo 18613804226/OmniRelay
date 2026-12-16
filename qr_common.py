@@ -94,6 +94,7 @@ AUTH_FILE = _find_file('quick-auth.json')
 # 日志落回 state/，不再跟着凭据文件走，程序目录保持干净。
 LOG = state_path('quick-proxy.log')
 
+HOST = (os.environ.get('QUICK_WS_HOST') or '127.0.0.1').strip() or '127.0.0.1'
 PORT = int(os.environ.get('QUICK_WS_PORT') or 8767)
 MODEL = os.environ.get('QUICK_WS_MODEL') or 'quick-client'
 TIMEOUT_MS = int(os.environ.get('QUICK_WS_TIMEOUT') or 120000)

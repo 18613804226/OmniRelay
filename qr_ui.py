@@ -33,6 +33,7 @@ STATS_FILE = qr_common.state_path('quick-stats.json')
 REQUESTS_FILE = qr_common.state_path('quick-requests.jsonl')
 
 FIELDS = [
+    ('QUICK_WS_HOST', '监听地址', '127.0.0.1', '127.0.0.1 = 仅本机；0.0.0.0 = 局域网可访问（改完需重启中继，局域网访问需放行防火墙）'),
     ('QUICK_WS_PORT', '监听端口', '8767', 'base URL: http://127.0.0.1:<端口>/v1'),
     ('QUICK_AGENT_MODE', '默认模型', 'smart', '请求里的 model 优先；smart / balanced / fast（改完需重启中继生效）'),
     ('QUICK_THINKING', '思考强度', 'medium', 'low / medium / high'),
@@ -202,12 +203,17 @@ class State:
         except Exception:
             return 8767
 
+    def _ws_host(self):
+        # 探测用地址：绑定 0.0.0.0 时仍走本机回环，绑定具体 IP 时连那个 IP。
+        h = str(self.cfg.get('QUICK_WS_HOST') or '127.0.0.1').strip()
+        return h if h and h not in ('0.0.0.0', '::') else '127.0.0.1'
+
     def _port_busy(self, port):
         import socket as _socket
         s = _socket.socket()
         s.settimeout(0.4)
         try:
-            s.connect(('127.0.0.1', port))
+            s.connect((self._ws_host(), port))
             return True
         except Exception:
             return False
@@ -291,7 +297,7 @@ class State:
     def stats(self):
         port = str(self.cfg.get('QUICK_WS_PORT') or '8767')
         try:
-            with urllib.request.urlopen('http://127.0.0.1:%s/v1/stats' % port, timeout=0.6) as r:
+            with urllib.request.urlopen('http://%s:%s/v1/stats' % (self._ws_host(), port), timeout=0.6) as r:
                 return json.loads(r.read().decode('utf-8', 'replace'))
         except Exception:
             pass
@@ -744,6 +750,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
         Roo Code、Continue 等。<br>
         base URL：<code id="baseurl">http://127.0.0.1:8767/v1</code>
         <button class="cp" id="btnCopyUrl">复制</button><br>
+        监听地址设为 <code>0.0.0.0</code> 时，局域网其他设备把上面的 <code>127.0.0.1</code> 换成本机局域网 IP（如 <code>192.168.x.x</code>）再访问，并放行本机防火墙对应端口。<br>
         API Key：任意非空；model：<code>smart</code> / <code>balanced</code> / <code>fast</code>。<br><br>
         多协议：<code>/v1/messages</code>（Anthropic）、<code>/v1/responses</code>、
         <code>/v1beta/models/…:generateContent</code>（Gemini）。<br>
@@ -773,7 +780,7 @@ body.dark .warnicon{background:rgba(255,184,107,.14);color:#ffc785}
 const FIELDS = %FIELDS%;
 const TOGGLES = %TOGGLES%;
 const UNITS = {QUICK_WS_TIMEOUT:'ms', QUICK_MAX_BYTES:'字节', QUICK_HIST_CHARS:'字符'};
-const BASE_KEYS = ['QUICK_WS_PORT','QUICK_AGENT_MODE'];
+const BASE_KEYS = ['QUICK_WS_HOST','QUICK_WS_PORT','QUICK_AGENT_MODE'];
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 let cfg = {}, logSeq = 0, logGen = -1, autoScroll = true, running = false, busy = false;
@@ -835,9 +842,13 @@ function render(){
   });
   updateBaseUrl();
 }
+function displayHost(){
+  const h = String(cfg.QUICK_WS_HOST || '127.0.0.1').trim();
+  return (!h || h === '0.0.0.0' || h === '::') ? '127.0.0.1' : h;
+}
 function updateBaseUrl(){
   const p = cfg.QUICK_WS_PORT || '8767';
-  $('#baseurl').textContent = 'http://127.0.0.1:' + p + '/v1';
+  $('#baseurl').textContent = 'http://' + displayHost() + ':' + p + '/v1';
 }
 
 /* ---- log ---- */
@@ -1057,7 +1068,7 @@ async function refresh(){
     const rm = s.resolved_model ? (' · 模型 ' + shortModel(s.resolved_model)) : '';
     const cp = cachePct(s.cache_read_tokens, s.cache_write_tokens);
     const ch = cp ? (' · 缓存命中 ' + cp) : '';
-    $('#ovSub').textContent = '当前反代：' + (r.active_target || 'Amazon Quick') + ' · ' + (running ? ('运行中 http://127.0.0.1:' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
+    $('#ovSub').textContent = '当前反代：' + (r.active_target || 'Amazon Quick') + ' · ' + (running ? ('运行中 http://' + displayHost() + ':' + (cfg.QUICK_WS_PORT||'8767') + '/v1' + rm + ch) : '未启动');
     $('#ovBadge').textContent = running ? '在线' : '离线';
     $('#ovBadge').classList.toggle('ok', running);
     $('#srvPid').textContent = running ? String(r.pid || '-') : '-';
@@ -1126,6 +1137,11 @@ async function toggleServer(){
   const inp = document.querySelector('[data-k="QUICK_WS_PORT"]');
   if(inp) inp.classList.toggle('bad', !ok);
   if(!ok){ if(inp) inp.focus(); return; }
+  const h = String(cfg.QUICK_WS_HOST || '').trim();
+  const hInp = document.querySelector('[data-k="QUICK_WS_HOST"]');
+  const hOk = !h || /^[^\s\/]+$/.test(h);
+  if(hInp) hInp.classList.toggle('bad', !hOk);
+  if(!hOk){ if(hInp) hInp.focus(); return; }
   setToggleBusy(true, '启动中…');
   await api('/api/config', cfg);
   const r = await api('/api/start', cfg);

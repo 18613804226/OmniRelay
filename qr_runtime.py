@@ -365,6 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/v1/stats':
             with _STATS_LOCK:
                 obj = dict(STATS)
+            obj['host'] = HOST
             obj['port'] = PORT
             obj['pid'] = os.getpid()
             obj['uptime_s'] = int(time.time() - _STARTED_AT)
@@ -1573,7 +1574,7 @@ def main():
     _tls_cert = os.environ.get('QUICK_TLS_CERT') or ''
     _tls_key = os.environ.get('QUICK_TLS_KEY') or ''
     scheme = 'https' if (_tls_cert and _tls_key) else 'http'
-    print('quick-proxy (python) listening on %s://127.0.0.1:%d/v1' % (scheme, PORT))
+    print('quick-proxy (python) listening on %s://%s:%d/v1' % (scheme, HOST, PORT))
     print('captured : ' + (CAPTURE or '(not found - only quick-auth.json is needed)'))
     print('auth file: ' + (AUTH_FILE or '(not found - 将直接用凭据管理器合成连接地址)'))
     print('log file : ' + LOG)
@@ -1619,10 +1620,10 @@ def main():
     auth_report()
 
     try:
-        server = _HTTPServer(('127.0.0.1', PORT), Handler)
+        server = _HTTPServer((HOST, PORT), Handler)
     except OSError as e:
-        print('启动失败：端口 %d 已被占用（%s）' % (PORT, e))
-        print('请先结束占用该端口的旧进程，或用 QUICK_WS_PORT 换一个端口。')
+        print('启动失败：%s:%d 绑定失败（%s）' % (HOST, PORT, e))
+        print('请先结束占用该端口的旧进程，或用 QUICK_WS_PORT 换一个端口，并确认 QUICK_WS_HOST 填写正确。')
         sys.exit(1)
     if _tls_cert and _tls_key:
         import ssl
