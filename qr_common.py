@@ -26,7 +26,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 
 APP_NAME = 'OmniRelay'
-APP_VERSION = '0.0.21'
+APP_VERSION = '0.1.0'
 
 
 # --------------------------------------------------------------------------
