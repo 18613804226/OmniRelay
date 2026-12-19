@@ -205,7 +205,7 @@ magpie reply: reused=True text_len=0 calls=1 notes=0 dropped=None truncated=Fals
 |---|---|---|
 | `QUICK_WS_HOST` | `127.0.0.1` | 监听地址。`127.0.0.1` = 仅本机；`0.0.0.0` = 局域网可访问（其他设备用本机局域网 IP 连接，需放行防火墙；局域网内知道地址即可调用，注意配额风险，不要映射到公网） |
 | `QUICK_WS_PORT` | `8767` | 监听端口 |
-| `QUICK_WS_TIMEOUT` | `120000` | 每轮超时（毫秒），超时后发送 `stop_generation` |
+| `QUICK_WS_TIMEOUT` | `300000` | 每轮超时（毫秒，默认 5 分钟），超时后发送 `stop_generation` |
 | `QUICK_AGENT_MODE` | `smart` | 默认模型模式；请求里的 `model` 字段优先（支持 `smart` / `balanced` / `fast`，不区分大小写，`balance` 兼容为 `balanced`） |
 | `QUICK_THINKING` | `medium` | 思考强度（`low` / `medium` / `high`） |
 | `QUICK_REASONING` | `1` | `1` = 流式透传思考过程为 `reasoning_content`，`0` = 关闭 |
@@ -218,7 +218,7 @@ magpie reply: reused=True text_len=0 calls=1 notes=0 dropped=None truncated=Fals
 | `QUICK_CONTEXT_TOKENS` | `auto` | `/v1/models` 上报的上下文窗口；`auto` = 用服务端自报的窗口，上限 200000 |
 | `QUICK_MAX_BYTES` | `60000` | 每个提示词的软字节预算（上游硬上限 62.5 KB） |
 | `QUICK_WORKSPACE` | *未设置* | 可选：无工具首轮内联的目录，留空时带工具链路会自动从客户端消息探测并由模型按需 `read` |
-| `QUICK_KEEPALIVE` | `0` | 每个 thread 复用一条 WebSocket（省掉 TLS + 握手） |
+| `QUICK_KEEPALIVE` | `1` | 每个 thread 复用一条 WebSocket（省掉 TLS + 握手和每轮历史回放；`0` 关闭） |
 | `QUICK_PING_INTERVAL` | `25` | 长等待期间 WebSocket `ping` 心跳间隔（秒） |
 
 ---

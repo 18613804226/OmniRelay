@@ -37,7 +37,7 @@ FIELDS = [
     ('QUICK_WS_PORT', '监听端口', '8767', 'base URL: http://127.0.0.1:<端口>/v1'),
     ('QUICK_AGENT_MODE', '默认模型', 'smart', '请求里的 model 优先；smart / balanced / fast（改完需重启中继生效）'),
     ('QUICK_THINKING', '思考强度', 'medium', 'low / medium / high'),
-    ('QUICK_WS_TIMEOUT', '单轮超时', '120000', '超时后发送 stop_generation'),
+    ('QUICK_WS_TIMEOUT', '单轮超时', '300000', '超时后发送 stop_generation'),
     ('QUICK_MAX_BYTES', '单帧软上限', '60000', '服务端硬限 64 KB，留壳位'),
     ('QUICK_HIST_CHARS', '历史压缩触发', '1200000', '超过才压缩历史'),
     ('QUICK_WORKSPACE', '内联工作目录', '', '留空 = 模型用自己的 read 工具'),
@@ -45,7 +45,7 @@ FIELDS = [
 TOGGLES = [
     ('QUICK_DELTA', '增量发送', '每轮只发新增', True),
     ('QUICK_AUTO_TOKEN', '自动凭据', '凭据管理器读令牌', True),
-    ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手', False),
+    ('QUICK_KEEPALIVE', '复用 WebSocket', '省握手和历史回放', True),
     ('QUICK_REASONING', '转发思考过程', '流式输出 reasoning_content', True),
     ('QUICK_TEXT_ATTACH', '超长文本走附件', '超 64KB 自动上传 txt 附件免截断', True),
     ('QUICK_DIRECT_CHAT', '直聊模式', '关闭才看得到截图/文本附件（开启更简短）', False),

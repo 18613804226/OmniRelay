@@ -97,7 +97,7 @@ LOG = state_path('quick-proxy.log')
 HOST = (os.environ.get('QUICK_WS_HOST') or '127.0.0.1').strip() or '127.0.0.1'
 PORT = int(os.environ.get('QUICK_WS_PORT') or 8767)
 MODEL = os.environ.get('QUICK_WS_MODEL') or 'quick-client'
-TIMEOUT_MS = int(os.environ.get('QUICK_WS_TIMEOUT') or 120000)
+TIMEOUT_MS = int(os.environ.get('QUICK_WS_TIMEOUT') or 300000)
 WORKSPACE = os.environ.get('QUICK_WORKSPACE') or ''
 MAX_PROMPT = int(os.environ.get('QUICK_MAX_PROMPT') or 64000)
 # 实测硬上限：Quick 服务端对单条 user_message 有 64 KB 的限制，超了直接回
@@ -142,9 +142,10 @@ LAST_CTX = {'v': 0}
 DELTA_ON = os.environ.get('QUICK_DELTA') != '0'
 
 # 同一个 thread 复用一条 WebSocket：省掉每轮的 TLS + 握手（0.3-0.7 秒），
-# 也更接近真客户端。任何异常都会关掉它并重连重试一次，所以打开它不会把链路
-# 搞死；QUICK_KEEPALIVE=1 才启用，默认保持一次性连接的行为。
-KEEPALIVE = os.environ.get('QUICK_KEEPALIVE') == '1'
+# 热连接还会跳过每轮 session_sync 历史回放（长会话能省 16-35 秒），更接近真客户端。
+# 任何异常都会关掉它并重连重试一次，所以默认开启；QUICK_KEEPALIVE=0 可关闭。
+KEEPALIVE = (os.environ.get('QUICK_KEEPALIVE') or '1').strip().lower() not in (
+    '0', 'false', 'off', 'no')
 
 # One Quick conversation per proxy process. A fresh uuid per request made the
 # Quick client open a brand-new conversation for every Kilo turn, so the

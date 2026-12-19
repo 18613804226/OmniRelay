@@ -15,7 +15,7 @@ rem Listen address: 127.0.0.1 = this machine only, 0.0.0.0 = reachable from
 rem other LAN devices (allow the port through Windows Firewall first).
 if not defined QUICK_WS_HOST      set "QUICK_WS_HOST=127.0.0.1"
 if not defined QUICK_WS_PORT      set "QUICK_WS_PORT=8767"
-if not defined QUICK_WS_TIMEOUT   set "QUICK_WS_TIMEOUT=120000"
+if not defined QUICK_WS_TIMEOUT   set "QUICK_WS_TIMEOUT=300000"
 if not defined QUICK_MAX_PROMPT   set "QUICK_MAX_PROMPT=64000"
 if not defined QUICK_CTX_CHARS    set "QUICK_CTX_CHARS=48000"
 if not defined QUICK_FILE_CHARS   set "QUICK_FILE_CHARS=36000"
@@ -53,10 +53,10 @@ if not defined QUICK_HIST_KEEP        set "QUICK_HIST_KEEP=24000"
 rem 1 = send only the new part of each turn (needs the server to keep the
 rem thread; verify once with deltaprobe.bat). 0 = old full-history resend.
 if not defined QUICK_DELTA            set "QUICK_DELTA=1"
-rem Reuse one WebSocket for the whole thread (skips TLS+handshake per turn).
-rem Anything that goes wrong falls back to a fresh socket, so it is safe to
-rem try; leave it at 0 if you want the old connect-per-turn behaviour.
-if not defined QUICK_KEEPALIVE        set "QUICK_KEEPALIVE=0"
+rem Reuse one WebSocket for the whole thread (skips TLS+handshake and the
+rem session_sync replay per turn). Anything that goes wrong falls back to a
+rem fresh socket, so it is safe; set 0 for the old connect-per-turn behaviour.
+if not defined QUICK_KEEPALIVE        set "QUICK_KEEPALIVE=1"
 rem How many files the first turn may read while ranking them (I/O bound).
 if not defined QUICK_RANK_SCAN        set "QUICK_RANK_SCAN=160"
 rem 1 = take the access token from the Windows Credential Manager instead of
